@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { EditDecision, CaptionStyle, RefinementEntry } from "@/types";
 import { VPreview } from "./VPreview";
 import { toast } from "sonner";
@@ -592,7 +592,7 @@ interface ResultViewProps {
   onDownload?: () => void;
 }
 
-export function ResultView({ project, videoSrc, recutting = false, refining = false, onAdjust, onRefine, onDownload }: ResultViewProps) {
+export function ResultView({ project, videoSrc, recutting = false, refining = false, onAdjust, onRefine }: ResultViewProps) {
   const ed = project.edit_decisions;
 
   const [selections, setSelections] = useState<Record<string, number>>(() => deriveSelections(ed));

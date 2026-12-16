@@ -41,7 +41,7 @@ export default function TermsPage() {
       <p style={S.p}>
         Flicko is an AI-assisted video editing service. You upload footage, describe your goal, and Flicko
         produces an edited video with a written rationale for its creative decisions.
-        Flicko is provided "as is." Edit quality varies based on footage quality, clip length, and goal clarity.
+        Flicko is provided &ldquo;as is.&rdquo; Edit quality varies based on footage quality, clip length, and goal clarity.
         We do not guarantee any specific outcome, viral performance, or platform approval.
       </p>
 
