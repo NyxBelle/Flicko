@@ -44,10 +44,17 @@ jobs:
           python-version: "3.11"
 
       - name: Check Python syntax
-        run: python -m py_compile backend/flicko_worker.py
+        run: python -m py_compile backend/flicko_worker.py backend/ingest.py
 
       - name: Install core deps
-        run: pip install fastapi pydantic
+        run: pip install fastapi pydantic pytest
 
       - name: Validate FastAPI app imports
         run: python -c "import ast; ast.parse(open('backend/flicko_worker.py').read()); print('AST OK')"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Ingest tests
+        working-directory: backend
+        run: python -m pytest tests -q

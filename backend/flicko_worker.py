@@ -19,6 +19,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+import ingest
+
 # Sentry — initialise only when DSN is provided.
 # Add SENTRY_DSN to Railway worker env vars to activate.
 # Get DSN from sentry.io → your project → Settings → Client Keys.
@@ -276,6 +278,40 @@ def _download(url: str, dest: str) -> None:
             f.write(chunk)
 
 
+def _ingest_sources(video_urls: list, work: str) -> list:
+    """
+    Download each clip and convert it to a mezzanine (see ingest.py).
+    Returns [(mezzanine_path, MediaInfo)], in upload order. Originals are deleted
+    once converted to keep disk use down.
+    """
+    if not video_urls:
+        raise ingest.IngestError("No video files were provided.")
+    out = []
+    for i, url in enumerate(video_urls):
+        raw = os.path.join(work, f"raw_{i}")
+        mezz = os.path.join(work, f"src_{i}.mp4")
+        _download(url, raw)
+        label = f"Clip {i + 1}" if len(video_urls) > 1 else "Your clip"
+        info = ingest.normalise(raw, mezz, label=label)
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+        out.append((mezz, info))
+    return out
+
+
+def _user_error_message(exc: Exception, tb: str) -> str:
+    """Plain message for clip problems; type + last frame for everything else."""
+    if isinstance(exc, ingest.IngestError):
+        return str(exc)
+    last_loc = next(
+        (ln.strip() for ln in reversed(tb.splitlines()) if ln.strip().startswith("File")),
+        "",
+    )
+    return f"{type(exc).__name__}: {exc}" + (f"\n\n{last_loc}" if last_loc else "")
+
+
 def _duration(path: str) -> float:
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -372,6 +408,26 @@ def _get_whisper():
         except ImportError:
             print("[whisper] faster-whisper not installed. Run: pip install faster-whisper")
     return _whisper_model
+
+
+def _transcribe_sources(ingested: list, work: str) -> tuple:
+    """
+    Join the mezzanines (safe to stream-copy: they share one format), extract a
+    16 kHz mono WAV proxy and transcribe that. Timestamps are on the same timeline
+    the renderer cuts from.
+    """
+    combined = os.path.join(work, "combined.mp4")
+    ingest.concat_copy([p for p, _ in ingested], combined)
+    audio_proxy = os.path.join(work, "audio_16k.wav")
+    ingest.make_audio_proxy(combined, audio_proxy)
+    try:
+        return _transcribe_local(audio_proxy)
+    finally:
+        for p in (combined, audio_proxy):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 def _transcribe_local(video_path: str) -> tuple:
@@ -843,30 +899,34 @@ def _do_render(
     supabase_key: str,
     tx_words: Optional[list],
     user_tier: str = "free",
+    ingested: Optional[list] = None,
 ):
     """
     Renders a video and writes the final status directly to Supabase.
     Raises an exception on failure so callers can handle it.
-    No longer depends on _jobs dict for cross-request state.
+
+    `ingested` is the [(mezzanine_path, MediaInfo)] list from _ingest_sources when
+    the caller already has it (the /process pipeline); otherwise the clips are
+    downloaded and normalised here. Either way the timeline is identical.
     """
     work = None
     try:
         work = tempfile.mkdtemp(prefix=f"flicko_{project_id[:8]}_")
 
-        # 1. Download source videos
-        sources, src_durs, cumul = [], [], []
-        acc = 0.0
-        for i, url in enumerate(video_urls):
-            p = os.path.join(work, f"src_{i}.mp4")
-            _download(url, p)
-            d = _duration(p)
-            sources.append(p)
-            src_durs.append(d)
+        # 1. Mezzanine sources (normalised: 30 fps, rotation applied, audio always present)
+        if ingested is None:
+            ingested = _ingest_sources(video_urls, work)
+        sources = [p for p, _ in ingested]
+        infos = [info for _, info in ingested]
+        src_durs = [info.duration for info in infos]
+        cumul, acc = [], 0.0
+        for d in src_durs:
             cumul.append(acc)
             acc += d
 
         vf_str = _vf(platform)
         is_vertical = platform in ("tiktok", "reels", "shorts")
+        face_proxies: dict = {}  # source index -> low-res proxy for face detection
 
         # 2. Extract segments in Claude's editorial order
         segs = sorted(ed.segments, key=lambda s: s.order)
@@ -888,9 +948,16 @@ def _do_render(
             seg_vf = vf_str
             if is_vertical:
                 try:
-                    face_result = _detect_subject_x_window(sources[src_i], ls, le)
+                    # Detect on a 360p proxy (same timeline, far cheaper to decode);
+                    # face_x is a fraction of width, so it applies to the mezzanine as-is.
+                    if src_i not in face_proxies:
+                        proxy = os.path.join(work, f"proxy_{src_i}.mp4")
+                        ingest.make_video_proxy(sources[src_i], proxy)
+                        face_proxies[src_i] = proxy
+                    face_result = _detect_subject_x_window(face_proxies[src_i], ls, le)
                     if face_result is not None:
-                        face_x, src_w, src_h = face_result
+                        face_x = face_result[0]
+                        src_w, src_h = infos[src_i].width, infos[src_i].height
                         seg_vf = _vf_portrait_with_face(src_w, src_h, face_x)
                         label = f"{face_x:.0%}" if face_x is not None else "center fallback"
                         print(f"[reframe] clip {idx}: face={label}")
@@ -918,14 +985,9 @@ def _do_render(
         if not _run_remotion(job_id, extracted, ext_durs, phrase_captions, ed, platform, final, extracted_segs):
             renderer_used = "ffmpeg"
             print("[worker] Falling back to FFmpeg concat (no transitions/captions)")
-            concat_list = os.path.join(work, "concat.txt")
-            with open(concat_list, "w") as f:
-                for c in extracted:
-                    f.write(f"file '{c}'\n")
-            subprocess.run(
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list, "-c", "copy", final],
-                check=True, capture_output=True,
-            )
+            # Every clip comes from _ffmpeg_cut on a mezzanine, so all share codec,
+            # frame rate and an audio track: a stream copy is safe.
+            ingest.concat_copy(extracted, final)
 
         # 4b. Mix background music when requested
         if ed.audio_treatment in ("trending_sound", "flicko_decides"):
@@ -992,29 +1054,12 @@ def transcribe(req: TranscribeRequest):
     work = None
     try:
         work = tempfile.mkdtemp(prefix="flicko_tx_")
-        local_paths, total_dur = [], 0.0
-
-        for i, url in enumerate(req.video_urls):
-            p = os.path.join(work, f"src_{i}.mp4")
-            _download(url, p)
-            total_dur += _duration(p)
-            local_paths.append(p)
-
-        if len(local_paths) > 1:
-            lst = os.path.join(work, "concat.txt")
-            with open(lst, "w") as f:
-                for p in local_paths:
-                    f.write(f"file '{p}'\n")
-            combined = os.path.join(work, "combined.mp4")
-            subprocess.run(
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", combined],
-                check=True, capture_output=True,
-            )
-            send_path = combined
-        else:
-            send_path = local_paths[0]
-
-        transcript_text, transcript_words = _transcribe_local(send_path)
+        try:
+            ingested = _ingest_sources(req.video_urls, work)
+        except ingest.IngestError as e:
+            raise HTTPException(422, str(e))
+        total_dur = sum(info.duration for _, info in ingested)
+        transcript_text, transcript_words = _transcribe_sources(ingested, work)
 
         if not transcript_text:
             transcript_text = "[Transcription failed — install faster-whisper: pip install faster-whisper]"
@@ -1061,13 +1106,9 @@ def render(req: RenderRequest):
         except Exception as exc:
             tb = traceback.format_exc()
             print(f"[render] {job_id} failed:\n{tb}")
-            last_loc = next(
-                (ln.strip() for ln in reversed(tb.splitlines()) if ln.strip().startswith("File")),
-                "",
-            )
             _update_project(sb_url, sb_key, req.project_id, {
                 "status": "failed",
-                "error_message": f"{type(exc).__name__}: {exc}" + (f"\n\n{last_loc}" if last_loc else ""),
+                "error_message": _user_error_message(exc, tb),
             })
 
     threading.Thread(target=_run, daemon=True).start()
@@ -1369,34 +1410,15 @@ def _do_process(job_id: str, req: ProcessRequest) -> None:
         # Stage 1: Transcription
         status("transcribing")
         work = tempfile.mkdtemp(prefix=f"flicko_{pid[:8]}_")
-        local_paths, total_dur = [], 0.0
-        clip_boundaries = []  # list of (start_sec, end_sec) per clip
+        ingested = _ingest_sources(req.video_urls, work)
 
-        for i, url in enumerate(req.video_urls):
-            p = os.path.join(work, f"src_{i}.mp4")
-            _download(url, p)
-            dur = _duration(p)
-            clip_boundaries.append((total_dur, total_dur + dur))
-            total_dur += dur
-            local_paths.append(p)
+        total_dur = 0.0
+        clip_boundaries = []  # list of (start_sec, end_sec) per clip, on the mezzanine timeline
+        for _, info in ingested:
+            clip_boundaries.append((total_dur, total_dur + info.duration))
+            total_dur += info.duration
 
-        if not local_paths:
-            raise RuntimeError("No video files could be downloaded")
-        if len(local_paths) > 1:
-            lst = os.path.join(work, "concat.txt")
-            with open(lst, "w") as f:
-                for p in local_paths:
-                    f.write(f"file '{p}'\n")
-            combined = os.path.join(work, "combined.mp4")
-            subprocess.run(
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", combined],
-                check=True, capture_output=True,
-            )
-            send_path = combined
-        else:
-            send_path = local_paths[0]
-
-        transcript_text, transcript_words = _transcribe_local(send_path)
+        transcript_text, transcript_words = _transcribe_sources(ingested, work)
         if not transcript_text:
             transcript_text = "[Transcription unavailable]"
 
@@ -1450,6 +1472,7 @@ def _do_process(job_id: str, req: ProcessRequest) -> None:
             sb_key,
             transcript_words,
             _fetch_tier(req.user_id),
+            ingested=ingested,  # reuse the mezzanines instead of downloading again
         )
 
         # Charge the edit only once the first render has succeeded.
@@ -1458,13 +1481,9 @@ def _do_process(job_id: str, req: ProcessRequest) -> None:
     except Exception as exc:
         tb = traceback.format_exc()
         print(f"[process] {pid} failed:\n{tb}")
-        last_loc = next(
-            (ln.strip() for ln in reversed(tb.splitlines()) if ln.strip().startswith("File")),
-            "",
-        )
         _update_project(sb_url, sb_key, pid, {
             "status": "failed",
-            "error_message": f"{type(exc).__name__}: {exc}" + (f"\n\n{last_loc}" if last_loc else ""),
+            "error_message": _user_error_message(exc, tb),
         })
     finally:
         if work and os.path.exists(work):
