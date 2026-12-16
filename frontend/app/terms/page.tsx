@@ -57,7 +57,7 @@ export default function TermsPage() {
       <p style={S.p}>You may only upload footage that you own or have explicit rights to use. You agree not to use Flicko to:</p>
       <ul style={S.ul}>
         <li style={S.li}>Edit footage containing illegal content of any kind</li>
-        <li style={S.li}>Produce content that infringes on another person's copyright, trademark, or right of publicity</li>
+        <li style={S.li}>Produce content that infringes on another person&apos;s copyright, trademark, or right of publicity</li>
         <li style={S.li}>Create or distribute deepfakes, non-consensual intimate imagery, or defamatory content</li>
         <li style={S.li}>Circumvent any technical limits of the service (e.g. edit quotas)</li>
         <li style={S.li}>Use automated scripts or bots to interact with the service</li>
@@ -67,7 +67,7 @@ export default function TermsPage() {
       <h2 style={S.h2}>4. Voice cloning</h2>
       <p style={S.p}>
         By uploading a voice sample, you confirm that it is your own voice and that you consent to Flicko
-        creating a voice model from it. You may not upload another person's voice without their explicit written consent.
+        creating a voice model from it. You may not upload another person&apos;s voice without their explicit written consent.
         Your voice model is tied to your account and deleted when your account is deleted.
       </p>
 

@@ -758,7 +758,7 @@ export function ResultView({ project, videoSrc, recutting = false, refining = fa
       {/* Claude's rationale summary */}
       {ed.rationale && (
         <div style={{ padding: "14px 22px", borderBottom: "1px solid var(--line)" }}>
-          <div style={{ fontFamily: "var(--font-mono), monospace", fontSize: 10, letterSpacing: "0.1em", textTransform: "uppercase", color: "var(--faint)", marginBottom: 8 }}>Director's note</div>
+          <div style={{ fontFamily: "var(--font-mono), monospace", fontSize: 10, letterSpacing: "0.1em", textTransform: "uppercase", color: "var(--faint)", marginBottom: 8 }}>Director&apos;s note</div>
           <p style={{ margin: 0, fontSize: 14, color: "var(--muted)", lineHeight: 1.6 }}>{ed.rationale}</p>
         </div>
       )}
