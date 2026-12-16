@@ -168,11 +168,21 @@ def _make_clip(path, size, rate, seconds, audio=True, rotate=None):
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast"]
     if audio:
         cmd += ["-c:a", "aac"]
-    if rotate is not None:
-        # Written as a display matrix by the MP4 muxer; the test skips if this build does not.
-        cmd += ["-metadata:s:v:0", f"rotate={rotate}"]
-    cmd.append(path)
+    if rotate is None:
+        cmd.append(path)
+        subprocess.run(cmd, check=True)
+        return
+    # Like a phone recording: stored landscape, with a display matrix saying "rotate".
+    # FFmpeg 6+ sets the matrix with -display_rotation on an input during a stream copy;
+    # older builds use the legacy rotate tag.
+    plain = path + ".plain.mp4"
+    cmd.append(plain)
     subprocess.run(cmd, check=True)
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-display_rotation", str(rotate),
+                        "-i", plain, "-c", "copy", path])
+    if r.returncode != 0:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", plain, "-c", "copy",
+                        "-metadata:s:v:0", f"rotate={rotate}", path], check=True)
 
 
 @needs_ffmpeg
