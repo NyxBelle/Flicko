@@ -12,6 +12,9 @@ function getServiceClient() {
   );
 }
 
+// Statuses of a first edit that is still running and will be charged when it finishes.
+const IN_FLIGHT_STATUSES = ["transcribing", "analyzing", "deciding", "editing"];
+
 export interface UsageCheckResult {
   allowed: boolean;
   reason?: string;
@@ -20,10 +23,17 @@ export interface UsageCheckResult {
   tier: UserTier;
 }
 
-export async function checkAndIncrementUsage(userId: string): Promise<UsageCheckResult> {
+/**
+ * Check whether the user may start a new edit. Does NOT charge it: the worker
+ * charges via public.record_completed_edit only after the first render succeeds,
+ * so failed jobs and retries do not consume quota.
+ *
+ * Edits already running count against the limit, so a user cannot start many
+ * jobs in parallel to exceed it.
+ */
+export async function checkUsage(userId: string, excludeProjectId?: string): Promise<UsageCheckResult> {
   const supabase = getServiceClient();
 
-  // Get user tier
   const { data: profile } = await supabase
     .from("profiles")
     .select("tier")
@@ -31,45 +41,39 @@ export async function checkAndIncrementUsage(userId: string): Promise<UsageCheck
     .single();
 
   const tier = ((profile as { tier?: string } | null)?.tier ?? "free") as UserTier;
-  const limits = TIER_LIMITS[tier];
+  const limits = TIER_LIMITS[tier] ?? TIER_LIMITS.free;
   const period = limits.period === "lifetime" ? "lifetime" : getCurrentPeriod();
 
-  // Get or create usage counter
-  const { data: existing } = await supabase
-    .from("usage_counters")
-    .select("id, edits_used")
+  let inFlightQuery = supabase
+    .from("projects")
+    .select("id", { count: "exact", head: true })
     .eq("user_id", userId)
-    .eq("period", period)
-    .maybeSingle();
+    .in("status", IN_FLIGHT_STATUSES);
+  if (excludeProjectId) inFlightQuery = inFlightQuery.neq("id", excludeProjectId);
 
-  const editsUsed = (existing as { id: string; edits_used: number } | null)?.edits_used ?? 0;
+  const [{ data: counter }, { count: inFlight }] = await Promise.all([
+    supabase
+      .from("usage_counters")
+      .select("edits_used")
+      .eq("user_id", userId)
+      .eq("period", period)
+      .maybeSingle(),
+    inFlightQuery,
+  ]);
 
-  if (editsUsed >= limits.edits) {
+  const editsUsed = (counter as { edits_used: number } | null)?.edits_used ?? 0;
+  const committed = editsUsed + (inFlight ?? 0);
+
+  if (committed >= limits.edits) {
+    const running = inFlight ? ` (${inFlight} still processing)` : "";
     return {
       allowed: false,
-      reason: `You have used all ${limits.edits} edit${limits.edits === 1 ? "" : "s"} for your ${tier} plan${limits.period === "monthly" ? " this month" : ""}. Upgrade to get more.`,
+      reason: `You have used all ${limits.edits} edit${limits.edits === 1 ? "" : "s"} for your ${tier} plan${limits.period === "monthly" ? " this month" : ""}${running}. Upgrade to get more.`,
       editsUsed,
       editsLimit: limits.edits,
       tier,
     };
   }
 
-  // Increment — upsert
-  if (existing) {
-    await supabase
-      .from("usage_counters")
-      .update({ edits_used: editsUsed + 1 })
-      .eq("id", (existing as { id: string; edits_used: number }).id);
-  } else {
-    await supabase
-      .from("usage_counters")
-      .insert({ user_id: userId, period, edits_used: 1 });
-  }
-
-  return {
-    allowed: true,
-    editsUsed: editsUsed + 1,
-    editsLimit: limits.edits,
-    tier,
-  };
+  return { allowed: true, editsUsed, editsLimit: limits.edits, tier };
 }

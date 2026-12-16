@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { EditDecision, CaptionStyle, MusicMood, MusicEnergy, ColorGrade, RefinementEntry } from "@/types";
+import type { EditDecision, CaptionStyle, RefinementEntry } from "@/types";
 import { VPreview } from "./VPreview";
 import { toast } from "sonner";
 
@@ -56,47 +56,11 @@ interface DecisionDef {
   field?: keyof EditDecision;
 }
 
+// Only settings the renderer actually applies are offered here. Pacing, colour
+// grade, music mood, voiceover, cold open and reframe choices are not executed by
+// the worker yet (roadmap P1), so they are not shown as adjustable. Users can still
+// ask for any change in plain English through the refine box.
 const DECISIONS: DecisionDef[] = [
-  {
-    id: "open",
-    icon: "scissors",
-    tag: "Cold open",
-    control: "chips",
-    options: [
-      { label: "Open cold on the line",   title: "Killed the setup. Started on the hook.",          body: "Your most gripping line was buried. I cut everything before it — the edit opens cold, right on the moment that makes people stop scrolling." },
-      { label: "Keep a 2s setup",         title: "Left a 2-second runway before the hook.",         body: "A breath of establishing context first, then the hook. Slightly slower in, but it orients viewers who like knowing where they are." },
-      { label: "Open on the reaction",    title: "Opened on the reaction, then the line.",          body: "We lead with the face — the expression, the moment — then land the hook line one beat later. More emotional, less immediate." },
-    ],
-  },
-  {
-    id: "reframe",
-    icon: "frame",
-    tag: "Reframe",
-    control: "chips",
-    options: [
-      { label: "Track the subject",       title: "Recut to 9:16 and tracked the subject.",          body: "You shot wide and landscape. I reframed vertical and kept the subject centered through every pan so nobody drifts out of frame." },
-      { label: "Static center crop",      title: "Locked a static 9:16 center crop.",               body: "No motion tracking — a clean, steady centered frame. Calmer and more predictable, though the subject drifts toward the edges on wide pans." },
-      { label: "Split-screen angles",     title: "Stacked both angles in a 9:16 split.",            body: "Wide on top, close-up below. Keeps two perspectives on screen at once — busier, but great when both angles matter." },
-    ],
-  },
-  {
-    id: "pacing",
-    icon: "clock",
-    tag: "Pacing",
-    control: "slider",
-    slider: { min: 0.8, max: 2.4, step: 0.1, defaultValue: 1.4 },
-    field: "pacing",
-    renderSlider: (v) => {
-      const tone =
-        v <= 1.2 ? "fast enough to stop a thumb mid-scroll"
-        : v <= 1.7 ? "fast enough to survive a feed, calm enough to never feel frantic"
-        : "relaxed and breathable — leaning into the storytelling";
-      return {
-        title: `Set the pace to ${v.toFixed(1)}s a beat.`,
-        body:  `I tightened the dead air and landed each beat at about ${v.toFixed(1)} seconds — ${tone}.`,
-      };
-    },
-  },
   {
     id: "sound",
     icon: "wave",
@@ -104,9 +68,8 @@ const DECISIONS: DecisionDef[] = [
     control: "chips",
     field: "audio_treatment",
     options: [
-      { label: "Trending sound",     title: "Dropped a trending sound under the b-roll.",    body: "Currently peaking on Reels. I ducked it −9dB under your voice so dialogue still carries but the energy builds.", fieldValue: "trending_sound" },
-      { label: "Mellow lo-fi bed",   title: "Laid a soft lo-fi bed underneath.",             body: "Understated and warm. Won't chase the trend, but ages well and keeps the focus fully on what you're saying.", fieldValue: "flicko_decides" },
-      { label: "No music",           title: "Left it on ambient sound only.",                body: "Just your voice and natural audio. Riskier on a feed, but raw and real — strong for a direct, documentary tone.", fieldValue: "flicko_decides" },
+      { label: "Background music",    title: "Background music under your audio.",  body: "A track picked for the video's energy plays quietly under your original audio.", fieldValue: "trending_sound" },
+      { label: "Original audio only", title: "Your original audio, no music.",       body: "Just your voice and natural sound, exactly as recorded (with light noise reduction).", fieldValue: "keep_original" },
     ],
   },
   {
@@ -116,47 +79,10 @@ const DECISIONS: DecisionDef[] = [
     control: "chips",
     field: "caption_style",
     options: [
-      { label: "Bold kinetic",        title: "Bold kinetic captions, one line at a time.",   body: "Synced to your speech, punch-words in the accent colour. Readability holds on mute — which is how 85% of this gets watched.", fieldValue: "bold_center" },
-      { label: "Minimal lower-third", title: "Quiet captions on a lower third.",             body: "Smaller, single line at the bottom. Less shouty — better when the footage is doing most of the talking.", fieldValue: "minimal_bottom" },
-      { label: "Word-by-word",        title: "Word-by-word pop, karaoke style.",             body: "Each word lands as it's spoken. Maximum energy and very sticky — can feel intense over a long cut.", fieldValue: "viral_highlight" },
-    ],
-  },
-  {
-    id: "voice",
-    icon: "mic",
-    tag: "Voice",
-    control: "chips",
-    field: "audio_treatment",
-    options: [
-      { label: "3-word cloned outro",  title: "Added a 3-word outro in your cloned voice.",   body: "A short CTA lands over the last frame — without you having to re-record a single thing.", fieldValue: "voiceover" },
-      { label: "No voiceover",         title: "Kept it to your live audio only.",             body: "No added voiceover — what you captured is all there is. Cleanest and most authentic, no synthetic anything.", fieldValue: "flicko_decides" },
-      { label: "Full narrated intro",  title: "A cloned-voice line sets up the premise.",     body: "A one-line narrated intro before the footage starts — useful when the raw open needs a bit more context.", fieldValue: "voiceover" },
-    ],
-  },
-  {
-    id: "music_vibe",
-    icon: "music",
-    tag: "Music",
-    control: "chips",
-    field: "music_mood",
-    options: [
-      { label: "High energy",   title: "High-energy track — drives the pace forward.",     body: "An upbeat, driving instrumental sits under the edit. Synced to the energy arc — it lifts on the peak and drops on the out.", fieldValue: "energetic" },
-      { label: "Chill & warm",  title: "A warm, low-key instrumental bed.",               body: "Understated and smooth. Keeps the focus on what you're saying — the music supports without competing.", fieldValue: "chill" },
-      { label: "Emotional",     title: "A softer, more emotional track underneath.",       body: "Works well when the content has weight — a personal story, a reveal, something the viewer should feel.", fieldValue: "melancholic" },
-      { label: "Epic / cinematic", title: "Big, cinematic sound — makes the stakes feel real.", body: "Reserved for content that earns it: a transformation, a pitch, a big moment. Overuse kills the effect.", fieldValue: "epic" },
-    ],
-  },
-  {
-    id: "color_grade",
-    icon: "palette",
-    tag: "Color",
-    control: "chips",
-    field: "color_grade",
-    options: [
-      { label: "Normalize",     title: "Balanced and clean — exposure matched across clips.",  body: "White balance and exposure normalized so all your clips feel like they were shot together. The safest, most professional starting point.", fieldValue: "normalize" },
-      { label: "Warm & golden", title: "Golden, amber tones — lifestyle and personal brand.",  body: "Adds warmth across the grade. Great for food, travel, or any content where you want the viewer to feel something cozy.", fieldValue: "warm" },
-      { label: "Moody",         title: "Desaturated, high contrast — cinematic weight.",       body: "Darker, richer shadows and pulled-back saturation. Used in documentary and storytelling — creates emotional gravity.", fieldValue: "moody" },
-      { label: "Bright & clean", title: "Lifted, airy — crisp and professional.",             body: "Open highlights and clean midtones. Best for tutorials, product content, and LinkedIn where clarity reads as credibility.", fieldValue: "bright_clean" },
+      { label: "Bold centre",    title: "Bold captions in the centre of the frame.", body: "Large word-by-word captions, highlighted as each word is spoken. Readable with the sound off.", fieldValue: "bold_center" },
+      { label: "Minimal bottom", title: "Smaller captions near the bottom.",         body: "Quieter captions low in the frame, for footage that should do most of the talking.", fieldValue: "minimal_bottom" },
+      { label: "Big highlight",  title: "Extra-large highlighted captions.",         body: "The biggest, boldest style. Maximum energy; can feel intense over a long cut.", fieldValue: "viral_highlight" },
+      { label: "No captions",    title: "No captions.",                               body: "The video plays without burned-in captions.", fieldValue: "none" },
     ],
   },
 ];
@@ -170,45 +96,31 @@ const PACING_TO_SLIDER: Record<string, number> = {
   slow:      2.2,
 };
 
-const SLIDER_TO_PACING = (v: number): EditDecision["pacing"] => {
-  if (v <= 1.0) return "very_fast";
-  if (v <= 1.4) return "fast";
-  if (v <= 1.9) return "medium";
-  return "slow";
-};
-
 const CAPTION_TO_OPTION: Record<string, number> = {
   bold_center:     0,
-  viral_highlight: 2,
-  minimal_bottom:  1,
   professional:    1,
-  none:            1,
-};
-
-const MUSIC_MOOD_TO_OPTION: Record<string, number> = {
-  energetic: 0, happy: 0,
-  chill: 1, neutral: 1, romantic: 1,
-  melancholic: 2, aggressive: 2,
-  epic: 3,
-};
-
-const COLOR_GRADE_TO_OPTION: Record<string, number> = {
-  normalize: 0, none: 0,
-  warm: 1,
-  moody: 2, cinematic: 2,
-  bright_clean: 3,
+  minimal_bottom:  1,
+  viral_highlight: 2,
+  none:            3,
 };
 
 function deriveSelections(ed: EditDecision): Record<string, number> {
+  // The worker adds music for trending_sound and flicko_decides; anything else has none.
+  const hasMusic = ed.audio_treatment === "trending_sound" || ed.audio_treatment === "flicko_decides";
   return {
-    open:        0,
-    reframe:     0,
-    sound:       ed.audio_treatment === "trending_sound" ? 0 : 1,
-    captions:    CAPTION_TO_OPTION[ed.caption_style] ?? 0,
-    voice:       ed.audio_treatment === "voiceover" ? 0 : 1,
-    music_vibe:  MUSIC_MOOD_TO_OPTION[ed.music_mood ?? "neutral"] ?? 0,
-    color_grade: COLOR_GRADE_TO_OPTION[ed.color_grade ?? "normalize"] ?? 0,
+    sound:    hasMusic ? 0 : 1,
+    captions: CAPTION_TO_OPTION[ed.caption_style] ?? 0,
   };
+}
+
+/** On-screen length of the edit: each segment's source span divided by its speed. */
+function editedRuntimeSeconds(ed: EditDecision): number {
+  return (ed.segments ?? []).reduce((sum, s) => sum + Math.max(0, s.end - s.start) / (s.speed && s.speed > 0 ? s.speed : 1), 0);
+}
+
+function formatRuntime(seconds: number): string {
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
 // ── DecisionCard ──────────────────────────────────────────────────────────────
@@ -522,13 +434,10 @@ function RefineFeedback({ onRefine, history, refining }: {
   );
 }
 
+/** Only fields the worker applies on re-render (see /api/projects/adjust). */
 export interface AdjustPayload {
   caption_style?: CaptionStyle;
   audio_treatment?: EditDecision["audio_treatment"];
-  pacing?: EditDecision["pacing"];
-  color_grade?: ColorGrade;
-  music_mood?: MusicMood;
-  music_energy?: MusicEnergy;
 }
 
 // ── Performance tracker ───────────────────────────────────────────────────────
@@ -753,15 +662,11 @@ export function ResultView({ project, videoSrc, recutting = false, refining = fa
     const changes: AdjustPayload = {};
     if (dec.field === "caption_style")   changes.caption_style   = option.fieldValue as CaptionStyle;
     else if (dec.field === "audio_treatment") changes.audio_treatment = option.fieldValue as EditDecision["audio_treatment"];
-    else if (dec.field === "color_grade")  changes.color_grade   = option.fieldValue as ColorGrade;
-    else if (dec.field === "music_mood")   changes.music_mood    = option.fieldValue as MusicMood;
     await onAdjust(changes);
   };
 
-  const applyPace = async (v: number) => {
-    triggerRecut("pacing", () => setPacing(v));
-    await onAdjust({ pacing: SLIDER_TO_PACING(v) });
-  };
+  // No slider decisions are offered while pacing is not executed by the renderer.
+  const applyPace = (v: number) => setPacing(v);
 
   // Caption style for the preview derives from current selection
   const captionOpt = DECISIONS.find(d => d.id === "captions")!.options![selections.captions];
@@ -799,25 +704,22 @@ export function ResultView({ project, videoSrc, recutting = false, refining = fa
         <span className="serif-i">here&rsquo;s every call I made.</span>
       </h1>
       <p style={{ margin: "12px 0 0", fontSize: "clamp(14px, 2vw, 16px)", color: "var(--muted)", maxWidth: 480, lineHeight: 1.55 }}>
-        Six decisions, all in service of one goal:{" "}
+        Every cut serves one goal:{" "}
         <strong style={{ color: "var(--ink)" }}>{(project.desired_outcome || "your goal").toLowerCase()}</strong>.
-        Don&rsquo;t like one? Adjust it and I&rsquo;ll re-cut.
+        Change the sound or captions below, or describe any other change and I&rsquo;ll re-cut.
       </p>
     </div>
   );
 
-  const currentMusicMood  = ed.music_mood   ?? "neutral";
-  const currentColorGrade = ed.color_grade  ?? "normalize";
+  const isVertical = ["tiktok", "reels", "shorts"].includes(project.target_platform);
+  const segmentCount = ed.segments?.length ?? 0;
 
   const summaryChips = (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 16 }}>
       {[
-        { icon: "clock",    label: "0:38 runtime" },
-        { icon: "frame",    label: "9:16 vertical" },
-        { icon: "sparkles", label: "8 decisions" },
-        { icon: "trend",    label: `${pacing.toFixed(1)}s pace` },
-        { icon: "music",    label: currentMusicMood },
-        { icon: "palette",  label: currentColorGrade.replace("_", " ") },
+        { icon: "clock",    label: `${formatRuntime(editedRuntimeSeconds(ed))} runtime` },
+        { icon: "frame",    label: isVertical ? "9:16 vertical" : "16:9 horizontal" },
+        { icon: "scissors", label: `${segmentCount} ${segmentCount === 1 ? "shot" : "shots"}` },
       ].map(({ icon, label }) => (
         <span key={label} className="chip" style={{ gap: 7 }}>
           <Icon name={icon} size={12} /> {label}

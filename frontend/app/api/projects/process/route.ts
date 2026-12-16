@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createServiceSupabase } from "@supabase/supabase-js";
-import { checkAndIncrementUsage } from "@/lib/usage";
+import { checkUsage } from "@/lib/usage";
 import { rateLimit } from "@/lib/rate-limit";
+import { callWorker } from "@/lib/worker";
 import type { Project } from "@/types";
-
-const WORKER_URL = process.env.OPENSHORTS_SERVICE_URL!;
-const WORKER_KEY = process.env.OPENSHORTS_API_KEY ?? "flicko-dev-key";
 
 function serviceClient() {
   return createServiceSupabase(
@@ -17,13 +15,13 @@ function serviceClient() {
 }
 
 export async function POST(req: NextRequest) {
-  const rl = await rateLimit(req, { limit: 5, windowSecs: 60, prefix: "process" });
-  if (!rl.allowed) return rl.response!;
-
   try {
     const supabase = await createServerClient();
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+    const rl = await rateLimit(req, { limit: 5, windowSecs: 60, prefix: "process" }, user.id);
+    if (!rl.allowed) return rl.response!;
 
     const { projectId } = await req.json() as { projectId: string };
     if (!projectId) return NextResponse.json({ error: "projectId required" }, { status: 400 });
@@ -35,8 +33,9 @@ export async function POST(req: NextRequest) {
 
     const p = project as Project;
 
-    // Tier enforcement
-    const usageCheck = await checkAndIncrementUsage(user.id);
+    // Tier enforcement. Nothing is charged here: the worker records the edit
+    // only after the first render succeeds, so failures and retries are free.
+    const usageCheck = await checkUsage(user.id, projectId);
     const svc = serviceClient();
     if (!usageCheck.allowed) {
       await svc.from("projects")
@@ -73,31 +72,21 @@ export async function POST(req: NextRequest) {
     }
 
     // Set status immediately so the UI shows EditingView right away
-    await svc.from("projects").update({ status: "transcribing" }).eq("id", projectId);
+    await svc.from("projects").update({ status: "transcribing", error_message: null }).eq("id", projectId);
 
-    // Hand off the full pipeline to Railway — it handles all stages and updates Supabase directly.
-    // Vercel returns immediately; no long-running work happens here.
-    const workerRes = await fetch(`${WORKER_URL}/process`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${WORKER_KEY}` },
-      body: JSON.stringify({
-        video_urls:           videoSignedUrls,
-        content_context:      p.content_context,
-        desired_outcome:      p.desired_outcome,
-        target_platform:      p.target_platform,
-        audio_preference:     p.audio_preference,
-        project_id:           projectId,
-        user_id:              user.id,
-        supabase_url:         process.env.NEXT_PUBLIC_SUPABASE_URL,
-        supabase_service_key: process.env.SUPABASE_SERVICE_ROLE_KEY,
-        anthropic_api_key:    process.env.ANTHROPIC_API_KEY,
-        has_voice_clone:      hasVoiceClone,
-        creator_patterns:     creatorPatterns ?? [],
-        user_tier:            usageCheck.tier,
-        style_preset:         p.style_preset ?? null,
-        jamendo_client_id:    process.env.JAMENDO_CLIENT_ID ?? null,
-      }),
-      signal: AbortSignal.timeout(15_000),
+    // Hand off the full pipeline to the worker. It holds its own credentials,
+    // reads the user's tier itself and updates Supabase directly.
+    const workerRes = await callWorker("/process", {
+      video_urls:       videoSignedUrls,
+      content_context:  p.content_context,
+      desired_outcome:  p.desired_outcome,
+      target_platform:  p.target_platform,
+      audio_preference: p.audio_preference,
+      project_id:       projectId,
+      user_id:          user.id,
+      has_voice_clone:  hasVoiceClone,
+      creator_patterns: creatorPatterns ?? [],
+      style_preset:     p.style_preset ?? null,
     });
 
     if (!workerRes.ok) {

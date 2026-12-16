@@ -30,7 +30,9 @@ export type ProjectStatus =
   | "done"
   | "failed";
 
-export type AudioTreatment = "flicko_decides" | "voiceover" | "trending_sound";
+// keep_original is produced by the worker's edit prompt; projects.audio_preference
+// (what the user picks before upload) only allows the other three.
+export type AudioTreatment = "flicko_decides" | "voiceover" | "trending_sound" | "keep_original";
 
 export type StylePreset = "raw_real" | "high_energy" | "cinematic" | "educational" | "viral_hook";
 

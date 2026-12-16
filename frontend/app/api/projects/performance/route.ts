@@ -4,13 +4,13 @@ import { reportClipPerformance } from "@/lib/projects.functions";
 import { rateLimit } from "@/lib/rate-limit";
 
 export async function POST(req: NextRequest) {
-  const rl = await rateLimit(req, { limit: 15, windowSecs: 60, prefix: "perf" });
-  if (!rl.allowed) return rl.response!;
-
   try {
     const supabase = await createClient();
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+    const rl = await rateLimit(req, { limit: 15, windowSecs: 60, prefix: "perf" }, user.id);
+    if (!rl.allowed) return rl.response!;
 
     const { projectId, views, likes, shares, comments, platform } = await req.json();
     if (!projectId || !platform) {

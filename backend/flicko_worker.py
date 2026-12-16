@@ -10,12 +10,12 @@ Run:
   uvicorn flicko_worker:app --host 0.0.0.0 --port 8001 --reload
 """
 
-import os, uuid, json, tempfile, shutil, subprocess, threading, traceback, time, platform
+import os, uuid, json, tempfile, shutil, subprocess, threading, traceback, time, platform, hmac, hashlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -49,15 +49,114 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Flicko Worker", version="3.0.0", lifespan=lifespan)
 
-# Restrict to the frontend origin. Set ALLOWED_ORIGIN in Railway env vars.
-# Falls back to "*" only when unset (local dev). Never leave unset in production.
-_ALLOWED_ORIGIN = os.getenv("ALLOWED_ORIGIN", "*")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[_ALLOWED_ORIGIN],
-    allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type"],
-)
+# The worker is called server-to-server by the Next.js API routes only, so browsers
+# never need CORS access. Set ALLOWED_ORIGIN only if a browser must reach /health.
+_ALLOWED_ORIGIN = os.getenv("ALLOWED_ORIGIN", "")
+if _ALLOWED_ORIGIN:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[_ALLOWED_ORIGIN],
+        allow_methods=["GET"],
+        allow_headers=["Content-Type"],
+    )
+
+# ─── Request signing ──────────────────────────────────────────────────────────
+# Every job request from Next.js carries:
+#   X-Flicko-Timestamp: unix seconds
+#   X-Flicko-Signature: hex HMAC-SHA256(WORKER_SHARED_SECRET, f"{timestamp}.{raw body}")
+# The worker rejects missing, stale (> 5 min) or wrong signatures.
+# WORKER_ALLOW_UNSIGNED=true skips the check for local development only.
+
+WORKER_SHARED_SECRET = os.getenv("WORKER_SHARED_SECRET", "")
+WORKER_ALLOW_UNSIGNED = os.getenv("WORKER_ALLOW_UNSIGNED", "false").lower() == "true"
+SIGNATURE_MAX_AGE_SECONDS = 300
+
+
+def compute_signature(secret: str, timestamp: str, body: bytes) -> str:
+    return hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+
+
+async def verify_signature(request: Request) -> None:
+    if WORKER_ALLOW_UNSIGNED:
+        return
+    if not WORKER_SHARED_SECRET:
+        raise HTTPException(503, "Worker is not configured: WORKER_SHARED_SECRET is unset")
+    ts = request.headers.get("x-flicko-timestamp", "")
+    sig = request.headers.get("x-flicko-signature", "")
+    try:
+        age = abs(time.time() - int(ts))
+    except ValueError:
+        raise HTTPException(401, "Missing or invalid signature")
+    if age > SIGNATURE_MAX_AGE_SECONDS:
+        raise HTTPException(401, "Signature expired")
+    body = await request.body()
+    expected = compute_signature(WORKER_SHARED_SECRET, ts, body)
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(401, "Missing or invalid signature")
+
+
+# ─── Supabase credentials (worker's own environment, never from requests) ─────
+
+def _supabase_creds() -> tuple:
+    url = os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL", "")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not url or not key:
+        raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set on the worker")
+    return url.rstrip("/"), key
+
+
+def _sb_headers(key: str) -> dict:
+    return {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+
+def _fetch_project(project_id: str, user_id: str) -> Optional[dict]:
+    """Return the project row if it exists and belongs to user_id, else None."""
+    sb_url, sb_key = _supabase_creds()
+    r = requests.get(
+        f"{sb_url}/rest/v1/projects",
+        headers=_sb_headers(sb_key),
+        params={"id": f"eq.{project_id}", "user_id": f"eq.{user_id}", "select": "id,edit_decisions"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    return rows[0] if rows else None
+
+
+def _fetch_tier(user_id: str) -> str:
+    """Read the user's tier from profiles. Unknown or missing means 'free' (watermarked)."""
+    sb_url, sb_key = _supabase_creds()
+    try:
+        r = requests.get(
+            f"{sb_url}/rest/v1/profiles",
+            headers=_sb_headers(sb_key),
+            params={"id": f"eq.{user_id}", "select": "tier"},
+            timeout=15,
+        )
+        r.raise_for_status()
+        rows = r.json()
+        tier = rows[0].get("tier") if rows else None
+        return tier if tier in ("free", "starter", "pro") else "free"
+    except Exception as e:
+        print(f"[tier] lookup failed for {user_id}, defaulting to free: {e}")
+        return "free"
+
+
+def _record_completed_edit(user_id: str) -> None:
+    """Count one edit against the user's quota. Called only after a successful first render."""
+    # Never raise: the render is already marked done, and a counting failure must not flip it to failed.
+    try:
+        sb_url, sb_key = _supabase_creds()
+        r = requests.post(
+            f"{sb_url}/rest/v1/rpc/record_completed_edit",
+            headers=_sb_headers(sb_key),
+            json={"p_user_id": user_id},
+            timeout=15,
+        )
+        if not r.ok:
+            print(f"[usage] record_completed_edit failed {r.status_code}: {r.text[:200]}")
+    except Exception as e:
+        print(f"[usage] record_completed_edit error: {e}")
 
 _IS_WINDOWS = platform.system() == "Windows"
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "base")
@@ -163,10 +262,8 @@ class RenderRequest(BaseModel):
     target_platform: str
     project_id: str
     user_id: str
-    supabase_url: str
-    supabase_service_key: str
+    # When omitted, the worker uses the transcript_words stored in the project's edit_decisions.
     transcript_words: Optional[List[dict]] = None
-    user_tier: str = "free"
 
 
 # ─── Utilities ────────────────────────────────────────────────────────────────
@@ -714,6 +811,27 @@ def _vf_portrait_with_face(src_w: int, src_h: int, face_x: Optional[float]) -> s
 
 # ─── Render pipeline ──────────────────────────────────────────────────────────
 
+def remap_words_to_output(tx_words: list, segs: list, seg_durations: list) -> list:
+    """
+    Map source-timeline word timestamps onto the rendered output timeline.
+
+    Each segment plays source [seg.start, seg.end) at seg.speed, so a word that
+    starts d seconds into the segment appears d / speed seconds into it on screen.
+    seg_durations are the measured on-screen durations of the extracted clips.
+    """
+    out_words = []
+    t = 0.0
+    for seg, dur in zip(segs, seg_durations):
+        speed = seg.speed if seg.speed and seg.speed > 0 else 1.0
+        for w in tx_words:
+            if seg.start <= w["start"] < seg.end:
+                start = t + (w["start"] - seg.start) / speed
+                end = t + (min(w["end"], seg.end) - seg.start) / speed
+                out_words.append({"word": w["word"], "start": start, "end": max(start, end)})
+        t += dur
+    return out_words
+
+
 def _do_render(
     job_id: str,
     video_urls: list,
@@ -789,19 +907,7 @@ def _do_render(
             raise ValueError("No segments extracted — check edit_decision timestamps")
 
         # 3. Remap transcript words to output timeline
-        out_words = []
-        if tx_words:
-            t = 0.0
-            for seg, dur in zip(extracted_segs, ext_durs):
-                for w in tx_words:
-                    if seg.start <= w["start"] < seg.end:
-                        offset = t + (w["start"] - seg.start)
-                        out_words.append({
-                            "word": w["word"],
-                            "start": offset,
-                            "end": offset + (w["end"] - w["start"]),
-                        })
-                t += dur
+        out_words = remap_words_to_output(tx_words or [], extracted_segs, ext_durs)
 
         phrase_captions = _group_to_phrase_captions(out_words)
 
@@ -881,7 +987,7 @@ def health():
     }
 
 
-@app.post("/transcribe")
+@app.post("/transcribe", dependencies=[Depends(verify_signature)])
 def transcribe(req: TranscribeRequest):
     work = None
     try:
@@ -924,9 +1030,19 @@ def transcribe(req: TranscribeRequest):
             shutil.rmtree(work, ignore_errors=True)
 
 
-@app.post("/render")
+@app.post("/render", dependencies=[Depends(verify_signature)])
 def render(req: RenderRequest):
     job_id = str(uuid.uuid4())
+    sb_url, sb_key = _supabase_creds()
+
+    project = _fetch_project(req.project_id, req.user_id)
+    if project is None:
+        raise HTTPException(404, "Project not found for this user")
+
+    # Fall back to the word timings saved with the project so re-renders keep captions.
+    tx_words = req.transcript_words
+    if not tx_words:
+        tx_words = (project.get("edit_decisions") or {}).get("transcript_words") or None
 
     def _run():
         try:
@@ -937,10 +1053,10 @@ def render(req: RenderRequest):
                 req.target_platform,
                 req.project_id,
                 req.user_id,
-                req.supabase_url,
-                req.supabase_service_key,
-                req.transcript_words or None,
-                req.user_tier,
+                sb_url,
+                sb_key,
+                tx_words,
+                _fetch_tier(req.user_id),
             )
         except Exception as exc:
             tb = traceback.format_exc()
@@ -949,7 +1065,7 @@ def render(req: RenderRequest):
                 (ln.strip() for ln in reversed(tb.splitlines()) if ln.strip().startswith("File")),
                 "",
             )
-            _update_project(req.supabase_url, req.supabase_service_key, req.project_id, {
+            _update_project(sb_url, sb_key, req.project_id, {
                 "status": "failed",
                 "error_message": f"{type(exc).__name__}: {exc}" + (f"\n\n{last_loc}" if last_loc else ""),
             })
@@ -1233,18 +1349,13 @@ class ProcessRequest(BaseModel):
     audio_preference: str
     project_id: str
     user_id: str
-    supabase_url: str
-    supabase_service_key: str
-    anthropic_api_key: Optional[str] = None
     has_voice_clone: bool = False
     creator_patterns: Optional[List[CreatorPattern]] = None
-    user_tier: str = "free"
     style_preset: Optional[str] = None
 
 
 def _do_process(job_id: str, req: ProcessRequest) -> None:
-    sb_url = req.supabase_url
-    sb_key = req.supabase_service_key
+    sb_url, sb_key = _supabase_creds()
     pid = req.project_id
 
     def status(s: str, extra: Optional[dict] = None) -> None:
@@ -1296,7 +1407,7 @@ def _do_process(job_id: str, req: ProcessRequest) -> None:
 
         # Stage 3: Claude edit decision
         status("deciding")
-        anthropic_key = req.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY", "")
+        anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not anthropic_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set on worker")
 
@@ -1338,8 +1449,11 @@ def _do_process(job_id: str, req: ProcessRequest) -> None:
             sb_url,
             sb_key,
             transcript_words,
-            req.user_tier,
+            _fetch_tier(req.user_id),
         )
+
+        # Charge the edit only once the first render has succeeded.
+        _record_completed_edit(req.user_id)
 
     except Exception as exc:
         tb = traceback.format_exc()
@@ -1357,8 +1471,10 @@ def _do_process(job_id: str, req: ProcessRequest) -> None:
             shutil.rmtree(work, ignore_errors=True)
 
 
-@app.post("/process")
+@app.post("/process", dependencies=[Depends(verify_signature)])
 def process_video(req: ProcessRequest):
+    if _fetch_project(req.project_id, req.user_id) is None:
+        raise HTTPException(404, "Project not found for this user")
     job_id = str(uuid.uuid4())
     threading.Thread(target=_do_process, args=(job_id, req), daemon=True).start()
     return {"ok": True, "job_id": job_id}

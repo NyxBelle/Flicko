@@ -31,10 +31,11 @@ const STYLE_PRESETS: { value: StylePreset; label: string; desc: string; icon: Re
   { value: "viral_hook",  label: "Viral Hook",   desc: "Entire edit optimised for the first 3 seconds",              icon: TrendingUp  },
 ];
 
-const AUDIO_OPTIONS: { value: AudioTreatment; label: string; desc: string; icon: React.ElementType; proOnly?: boolean }[] = [
+// comingSoon: shown but not selectable until the pipeline supports it (voiceover: roadmap P3.6).
+const AUDIO_OPTIONS: { value: AudioTreatment; label: string; desc: string; icon: React.ElementType; proOnly?: boolean; comingSoon?: boolean }[] = [
   { value: "flicko_decides", label: "Let Flicko decide", desc: "Flicko picks the best audio for your content", icon: Sparkles },
-  { value: "trending_sound", label: "Trending sound",    desc: "Overlay a viral audio track on your clip",   icon: Music   },
-  { value: "voiceover",      label: "My voice",          desc: "Narrate with your cloned voice",             icon: Mic, proOnly: true },
+  { value: "trending_sound", label: "Background music",  desc: "Mix a music track under your clip",          icon: Music   },
+  { value: "voiceover",      label: "My voice",          desc: "Narrate with your cloned voice",             icon: Mic, proOnly: true, comingSoon: true },
 ];
 
 function SectionLabel({ children }: { children: React.ReactNode }) {
@@ -290,8 +291,8 @@ export default function EditorPage() {
         <section>
           <SectionLabel>Audio treatment</SectionLabel>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {AUDIO_OPTIONS.map(({ value, label, desc, icon: Icon, proOnly }) => {
-              const locked = proOnly && userTier !== "pro";
+            {AUDIO_OPTIONS.map(({ value, label, desc, icon: Icon, proOnly, comingSoon }) => {
+              const locked = comingSoon || (proOnly && userTier !== "pro");
               const active = audioPreference === value && !locked;
               return (
                 <button
@@ -326,7 +327,7 @@ export default function EditorPage() {
                           textTransform: "uppercase", color: "var(--muted)",
                           border: "1px solid var(--line-2)", borderRadius: 999, padding: "3px 8px",
                         }}>
-                          <Lock size={9} /> Pro
+                          <Lock size={9} /> {comingSoon ? "Coming soon" : "Pro"}
                         </span>
                       )}
                     </div>

@@ -2,13 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createServiceSupabase } from "@supabase/supabase-js";
 import { makeEditDecision } from "@/lib/claude/editor";
+import { callWorker } from "@/lib/worker";
 import type { EditDecision, Project, RefinementEntry } from "@/types";
 
 // Claude calls can take up to ~30s; give the function room to breathe
 export const maxDuration = 90;
-
-const WORKER_URL = process.env.OPENSHORTS_SERVICE_URL!;
-const WORKER_KEY = process.env.OPENSHORTS_API_KEY ?? "flicko-dev-key";
 
 function serviceClient() {
   return createServiceSupabase(
@@ -56,6 +54,12 @@ export async function POST(req: NextRequest) {
     const duration = ed.video_duration_seconds
       ?? Math.max(...ed.segments.map(s => s.end), 30) + 15;
 
+    // Word timings and duration are pipeline data, not creative choices. Keep them
+    // out of the prompt (they can be thousands of tokens and would have to be echoed
+    // back inside max_tokens) and re-attach them to the saved decision below.
+    const { transcript_words: transcriptWords, video_duration_seconds: _omitDuration, ...decisionForClaude } = ed;
+    void _omitDuration;
+
     // Mark project as deciding so the UI immediately shows activity
     await db.from("projects").update({ status: "deciding" }).eq("id", projectId);
 
@@ -71,7 +75,7 @@ export async function POST(req: NextRequest) {
       userId: user.id,
       stylePreset: p.style_preset,
       refinementFeedback: feedback.trim(),
-      existingDecision: ed,
+      existingDecision: decisionForClaude as EditDecision,
       refinementHistory: (p.refinement_history ?? []) as RefinementEntry[],
     });
 
@@ -88,8 +92,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "No video files found" }, { status: 400 });
     }
 
-    // Preserve stored duration in the new decision
-    const decisionToSave = { ...updatedDecision, video_duration_seconds: duration };
+    // Preserve stored duration and word timings so later re-renders keep captions
+    const decisionToSave = {
+      ...updatedDecision,
+      video_duration_seconds: duration,
+      ...(transcriptWords ? { transcript_words: transcriptWords } : {}),
+    };
 
     // Save updated decision + history, kick off render
     await db.from("projects").update({
@@ -99,24 +107,13 @@ export async function POST(req: NextRequest) {
       render_url: null,
     }).eq("id", projectId);
 
-    const { data: profile } = await db.from("profiles").select("tier").eq("id", user.id).single();
-    const userTier = (profile as { tier?: string } | null)?.tier ?? "free";
-
-    const renderRes = await fetch(`${WORKER_URL}/render`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${WORKER_KEY}` },
-      body: JSON.stringify({
-        video_urls:           videoSignedUrls,
-        edit_decision:        updatedDecision,
-        target_platform:      p.target_platform,
-        project_id:           projectId,
-        user_id:              user.id,
-        supabase_url:         process.env.NEXT_PUBLIC_SUPABASE_URL,
-        supabase_service_key: process.env.SUPABASE_SERVICE_ROLE_KEY,
-        user_tier:            userTier,
-        transcript_words:     ed.transcript_words ?? null,
-      }),
-      signal: AbortSignal.timeout(15_000),
+    const renderRes = await callWorker("/render", {
+      video_urls:       videoSignedUrls,
+      edit_decision:    updatedDecision,
+      target_platform:  p.target_platform,
+      project_id:       projectId,
+      user_id:          user.id,
+      transcript_words: transcriptWords ?? null,
     });
 
     if (!renderRes.ok) {
