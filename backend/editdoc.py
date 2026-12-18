@@ -18,6 +18,7 @@ shared cases in schema/fixtures/edit-document.v1.json in CI.
 from __future__ import annotations
 
 import copy
+import json
 import math
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -74,8 +75,11 @@ def structural_errors(doc: Any) -> List[Dict[str, str]]:
     import edit_document
 
     try:
-        edit_document.EditDocument.model_validate(doc, strict=True)
-    except ValidationError as e:
+        # JSON mode: strict types, but enum strings and nested dicts validate as JSON would.
+        edit_document.EditDocument.model_validate_json(json.dumps(doc, allow_nan=False), strict=True)
+    except (TypeError, ValueError) as e:
+        if not isinstance(e, ValidationError):
+            return [_err("schema", "", f"not JSON: {e}")]
         return [_err("schema", "/" + "/".join(str(p) for p in x["loc"]), x["msg"]) for x in e.errors()]
     return []
 

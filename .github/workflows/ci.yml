@@ -59,7 +59,7 @@ jobs:
             -i schema/edit-document.v1.json -o /tmp/gen/edit-document.ts
           pip install "datamodel-code-generator==0.26.5" "black==24.10.0" "isort==5.13.2"
           datamodel-codegen --input schema/edit-document.v1.json --input-file-type jsonschema \
-            --output-model-type pydantic_v2.BaseModel --use-annotated \
+            --output-model-type pydantic_v2.BaseModel --use-annotated --enum-field-as-literal all --collapse-root-models \
             --use-title-as-name --target-python-version 3.11 --disable-timestamp \
             --output /tmp/gen/edit_document.py
 
