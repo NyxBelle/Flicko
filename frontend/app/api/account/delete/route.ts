@@ -3,7 +3,7 @@ import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createServiceSupabase, type SupabaseClient } from "@supabase/supabase-js";
 
 // Buckets whose objects are stored under a `${userId}/...` prefix.
-const USER_BUCKETS = ["videos", "renders", "voice-samples"] as const;
+const USER_BUCKETS = ["videos", "renders", "voice-samples", "media"] as const;
 const PAGE_SIZE = 100;
 
 /** List every object path under `prefix` in a bucket, descending into folders. */

@@ -22,6 +22,7 @@ export interface JamendoTrack {
 
 export type ProjectStatus =
   | "draft"
+  | "queued"
   | "transcribing"
   | "analyzing"
   | "deciding"

@@ -30,7 +30,14 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
-    return NextResponse.json(project);
+    // "N ahead of you" while the project waits for a worker (public.queue_position).
+    let queueAhead: number | null = null;
+    if (project.status === "queued") {
+      const { data: ahead } = await supabase.rpc("queue_position", { p_project_id: projectId });
+      queueAhead = typeof ahead === "number" ? ahead : null;
+    }
+
+    return NextResponse.json({ ...project, queue_ahead: queueAhead });
   } catch (err) {
     console.error("[Poll route error]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

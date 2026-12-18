@@ -14,21 +14,21 @@ Browser ──► Next.js frontend (frontend/, Railway or Vercel)
               │  API routes in app/api/*: auth, usage limits, billing, refinement via Claude
               ▼
             flicko_worker.py (backend/, Railway, Dockerfile.worker)
-              FastAPI: /process, /render, /transcribe, /health
-              faster-whisper → Claude edit decision → FFmpeg cuts + OpenCV face reframing
+              FastAPI: /health (public), /internal/queue (signed); jobs come from public.jobs
+              jobqueue.Runner claims a job → ingest (stored mezzanines) → faster-whisper → Claude → FFmpeg cuts + OpenCV face reframing
               → Remotion render (FFmpeg concat fallback) → music mix → watermark
-              → upload to Supabase "renders" → PATCH projects.status = done
+              → upload to Supabase "renders" → finish_job RPC (project done, quota charged once)
 ```
 
 **Request flow for a new edit**
 1. `app/(authenticated)/editor/page.tsx` creates a `projects` row and uploads the clips straight to the Supabase `videos` bucket, with real upload progress.
-2. `POST /api/projects/process` checks the rate limit (Upstash) and the tier usage (`lib/usage.ts`, `usage_counters`). It loads creator patterns, signs 7-hour video URLs, sets status `transcribing`, then POSTs `{WORKER_URL}/process` and returns at once.
-3. The worker runs the whole pipeline in a background thread and writes each status straight to Supabase over REST: `transcribing → analyzing → deciding → editing → rendering → done | failed`.
+2. `POST /api/projects/process` checks the rate limit (Upstash), loads creator patterns and calls the `enqueue_job` RPC (`lib/jobs.ts`). That one transaction checks the tier quota (completed + in-flight edits), the 3-active-jobs cap, inserts a `jobs` row and sets the project to `queued`.
+3. A worker claims the job (`claim_job`, `FOR UPDATE SKIP LOCKED`), renews a 120 s lease every 30 s, and writes each status through the fenced `job_write` RPC: `queued → transcribing → analyzing → deciding → editing → rendering → done | failed`. Transient errors retry after 30 s and 2 min (3 attempts); a retry resumes after the last finished stage (`jobs.stage`). Clip problems fail at once.
 4. The client polls `projects` (`app/(authenticated)/project/[id]/page.tsx`, `/api/projects/poll`) and plays the result from `renders`.
 
 **After the first render**
-- `POST /api/projects/refine` takes plain-English feedback. Claude runs **in the frontend** here (`lib/claude/editor.ts`, `makeEditDecision`), which updates the decision and appends to `refinement_history`. It then calls worker `/render`.
-- `POST /api/projects/adjust` merges direct changes to settings such as caption style, pacing or music mood. It can pick a Jamendo track, then calls worker `/render`.
+- `POST /api/projects/refine` takes plain-English feedback. Claude runs **in the frontend** here (`lib/claude/editor.ts`, `makeEditDecision`; moves into the worker as a `plan` job in P0.6). It enqueues a `render` job whose patch saves the decision and `refinement_history` in the same transaction.
+- `POST /api/projects/adjust` merges direct changes to caption style or sound and enqueues a `render` job the same way. A project has at most one running and one queued job: a new render request replaces the queued one while the running one finishes.
 - `POST /api/projects/performance` records clip stats in `clip_performance`. `lib/claude/patterns.ts` (Haiku) distils them into `creator_patterns`, and those feed back into later edit prompts.
 
 **Claude models in use:** `claude-opus-4-7` for edit decisions (`flicko_worker.py` and `lib/claude/editor.ts`) and `claude-haiku-4-5-20251001` for creator patterns. The editor system prompt is **duplicated** in `flicko_worker.py` (`_EDITOR_SYSTEM_PROMPT`, `_PRESET_PROMPTS`) and `frontend/lib/claude/editor.ts`. Change both together.
@@ -45,19 +45,21 @@ Browser ──► Next.js frontend (frontend/, Railway or Vercel)
 | `frontend/app/(authenticated)/` | Dashboard, editor (upload), `project/[id]` (status + result), pricing, settings, voice. |
 | `frontend/app/api/` | Route handlers: `projects/{process,refine,adjust,poll,performance}`, `billing/{paystack,flutterwave}`, `webhooks/{paystack,flutterwave,voice}`, `voice/upload`, `music/search`, `auth/callback`. |
 | `frontend/components/editor/` | Upload zone, processing status, editing view, `ResultView` (player, refine and adjust controls), `VPreview`. |
-| `frontend/lib/` | Supabase clients (`supabase/`), Claude (`claude/editor.ts`, `claude/patterns.ts`), payments, Jamendo music, Upstash rate limit, usage enforcement. |
+| `frontend/lib/` | Supabase clients (`supabase/`), Claude (`claude/editor.ts`, `claude/patterns.ts`), payments, Jamendo music, Upstash rate limit, `jobs.ts` (enqueue_job RPC). |
 | `frontend/supabase/migrations/` + `frontend/lib/supabase/schema.sql` | Two copies of the same schema: `profiles`, `subscriptions`, `projects`, `voice_clones`, `usage_counters`, `clip_performance`, `creator_patterns`, plus RLS. Storage buckets are commented out and must be created by hand. The `music` bucket the worker reads isn't in either file. |
 | `backend/flicko_worker.py` | **The live worker.** One self-contained FastAPI file. Deployed from `Dockerfile.worker` (Python 3.11, ffmpeg, Chromium, Node 20, Mesa/Vulkan for Remotion's `--gl=swangle`) through `backend/railway.toml`. Dependencies are in `requirements.worker.txt`. |
+| `backend/ingest.py` | Upload normalisation, imported by the worker and copied into the worker image. Every clip becomes a "mezzanine" (H.264/AAC, constant 30 fps, rotation applied, long side ≤ 1920, HDR tone-mapped, silent audio added when missing) so clips can be stream-copied together and all timestamps share one timeline. Also makes the 16 kHz WAV (Whisper) and 540p (face detection) proxies. The worker stores each mezzanine + 540p proxy in the private `media` bucket (`media_assets` table) and reuses them on retries and re-renders. |
+| `backend/jobqueue.py`, `backend/procs.py` | Job queue consumer (claim, heartbeat, fenced writes, finish, stage resume) and killable subprocesses: when a lease is lost every FFmpeg/Remotion child is killed and nothing more is written. Tests: `cd backend && python -m pytest tests -q` (FFmpeg tests skip without ffmpeg; SQL tests need `FLICKO_TEST_DATABASE_URL`). |
 | `backend/renderer/` | Remotion project (`src/FlickoVideo.tsx`, `Root.tsx`). It handles clips, transitions, Ken Burns zoom, karaoke captions and the hook text overlay. The worker copies clips into `renderer/public/` and writes `props_<id>.json` for each render. The `public/*.mp4` and `props_*.json` files committed here are leftovers from local renders. |
 | `backend/main.py`, `api/`, `models/`, `services/`, `workers/`, `config.py` | **Legacy backend**: FastAPI + SQLAlchemy/Postgres + Celery/Redis + Cloudflare R2. It used OpenAI Whisper, ElevenLabs and Pexels B-roll, with its own JWT auth and payments. Only `docker-compose.yml` and `app/auth/*` still use it. The live app goes around it. |
 | `backend/Dockerfile` | Image for the legacy `main.py`, used by `docker-compose.yml`. |
 | `nginx/nginx.conf` | Reverse proxy for the compose stack: `/api` goes to `backend:8000` and `/` to `frontend:3000`. |
-| `.github/workflows/ci.yml` | Frontend `tsc --noEmit` + `npm run lint`. Backend only runs `py_compile` and an AST parse of `flicko_worker.py`. There are no tests. |
+| `.github/workflows/ci.yml` | Frontend `tsc --noEmit` + `npm run lint`. Backend: `py_compile`, imports the worker, then runs `backend/tests` with FFmpeg and a Postgres 15 service (the queue SQL tests apply every migration to it). |
 
 ## docker-compose files
 
 - **`docker-compose.yml`**: runs the **legacy** stack locally (`backend` = `main.py`, a Celery `worker`, Postgres 15, Redis 7, nginx). It has **no `frontend` service**, so nginx's `frontend:3000` upstream won't resolve. It reads `.env` (see `.env.example`) and `DB_PASSWORD`.
-- **`docker-compose.openshorts.yml`**: builds and runs **OpenShorts** (github.com/mutonby/openshorts), a third-party service for AI transcription and face-tracked 9:16 clip generation. It expects a clone in a sibling folder, `../OpenShorts`, and its comments name a different machine's paths (`C:\Users\HomePC\Documents\...`). It exposes port 8000, which clashes with `docker-compose.yml`. S3 settings are dummy values because Flicko stores everything in Supabase, and a Gemini key was meant to travel per request in an `X-Gemini-Key` header. **It's vestigial:** the worker now does transcription itself (faster-whisper) and face reframing itself (OpenCV). It never calls OpenShorts, and `/transcribe` returns `"openshorts_clips": []`. The only trace left is the env var names `OPENSHORTS_SERVICE_URL` / `OPENSHORTS_API_KEY`, which now point at `flicko_worker.py`.
+- **`docker-compose.openshorts.yml`**: builds and runs **OpenShorts** (github.com/mutonby/openshorts), a third-party service for AI transcription and face-tracked 9:16 clip generation. It expects a clone in a sibling folder, `../OpenShorts`, and its comments name a different machine's paths (`C:\Users\HomePC\Documents\...`). It exposes port 8000, which clashes with `docker-compose.yml`. S3 settings are dummy values because Flicko stores everything in Supabase, and a Gemini key was meant to travel per request in an `X-Gemini-Key` header. **It's vestigial:** the worker now does transcription itself (faster-whisper) and face reframing itself (OpenCV). It never calls OpenShorts. The only trace left is the env var name `OPENSHORTS_API_KEY` (voice webhook).
 
 ## Environment variables
 
@@ -70,8 +72,6 @@ Browser ──► Next.js frontend (frontend/, Railway or Vercel)
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | supabase clients, middleware, auth callback | required. Middleware skips auth if unset or a placeholder. |
 | `SUPABASE_SERVICE_ROLE_KEY` | API routes, usage, patterns, webhooks, account delete | required. Never sent to the worker. |
 | `ANTHROPIC_API_KEY` | `lib/claude/*` (refine) | required |
-| `WORKER_URL` | `lib/worker.ts` | **URL of `flicko_worker`**, required. Falls back to `OPENSHORTS_SERVICE_URL`. |
-| `WORKER_SHARED_SECRET` | `lib/worker.ts` | required. HMAC key that signs every worker request; must equal the worker's value. |
 | `OPENSHORTS_API_KEY` | checked as `x-api-key` on `/api/webhooks/voice` | legacy name; voice cloning is disabled |
 | `NEXT_PUBLIC_APP_URL` | signup redirect, billing callbacks | payment libs default to `https://flicko.co` |
 | `JAMENDO_CLIENT_ID` | `lib/music/jamendo.ts`; also sent to the worker, which ignores the field | optional |
@@ -86,9 +86,10 @@ Browser ──► Next.js frontend (frontend/, Railway or Vercel)
 ### Worker (`backend/flicko_worker.py`)
 | Var | Default | Notes |
 |---|---|---|
-| `WORKER_SHARED_SECRET` | — | **required**. Without it `/process`, `/render`, `/transcribe` return 503. Requests need `X-Flicko-Timestamp` + `X-Flicko-Signature` (HMAC-SHA256 of `"{ts}.{body}"`, ±300 s). |
+| `WORKER_SHARED_SECRET` | — | Signs requests to `/internal/queue` (queue depth, held jobs). Without it that route returns 503. Requests need `X-Flicko-Timestamp` + `X-Flicko-Signature` (HMAC-SHA256 of `"{ts}.{body}"`, ±300 s). |
+| `WORKER_CONCURRENCY` | `1` | jobs one worker runs at once. Add Railway replicas for capacity. |
 | `WORKER_ALLOW_UNSIGNED` | `false` | local dev only: skips signature checks |
-| `ANTHROPIC_API_KEY` | — | required for `/process` |
+| `ANTHROPIC_API_KEY` | — | required for `process` jobs (edit decision) |
 | `SUPABASE_URL` (or `NEXT_PUBLIC_SUPABASE_URL`), `SUPABASE_SERVICE_ROLE_KEY` | — | required. All Supabase access, plus project-ownership checks and the user's tier (read from `profiles`). |
 | `ALLOWED_ORIGIN` | unset | CORS is off unless set; the worker is called server-to-server |
 | `WHISPER_MODEL` | `base` | faster-whisper model size, CPU int8 |
@@ -109,7 +110,7 @@ Optional: `ALGORITHM` (HS256), `ACCESS_TOKEN_EXPIRE_MINUTES` (10080), `OPENAI_AP
 
 Active work centres on the worker render pipeline: Remotion running in Docker, face-tracked reframing, karaoke captions, AI zoom, noise removal (`afftdn`), style presets, the refinement loop, upload progress and ResultView fixes.
 
-- **Quota is charged on success.** `lib/usage.ts` only checks (used + in-flight edits). The worker calls the `record_completed_edit` RPC after the first render succeeds (migration `20261216000000_p0_usage_and_schema_sync.sql`).
+- **Quota is charged on success.** `enqueue_job` checks used + in-flight edits; `finish_job` charges the edit (`record_completed_edit`) in the same transaction that marks a `process` job succeeded, only if `jobs.charged_at` was null (migration `20261218000000_p0_job_queue.sql`).
 - **Voice cloning is disabled** (`/voice` page and `api/voice/upload` return "coming soon"). The worker has no clone endpoint and nothing produces a voiceover.
 - `ResultView` only offers sound and caption changes, because those are the only settings the renderer applies. Pacing, colour grade and music mood are not executed yet.
 - `RenderRequest` and `ProcessRequest` ignore `jamendo_client_id`, and `adjust` sends a `music_track_url` the worker never uses. The worker picks music itself.
@@ -132,4 +133,4 @@ cd renderer && npm install && cd ..              # for Remotion
 uvicorn flicko_worker:app --host 0.0.0.0 --port 8001 --reload
 ```
 
-The worker needs `ffmpeg`/`ffprobe` on PATH. Point the frontend's `OPENSHORTS_SERVICE_URL` at `http://localhost:8001`.
+The worker needs `ffmpeg`/`ffprobe` on PATH. The worker and the frontend meet only in Supabase: point both at the same project, and the worker claims what the frontend enqueues.
