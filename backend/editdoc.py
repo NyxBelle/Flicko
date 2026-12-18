@@ -81,6 +81,13 @@ def structural_errors(doc: Any) -> List[Dict[str, str]]:
         if not isinstance(e, ValidationError):
             return [_err("schema", "", f"not JSON: {e}")]
         return [_err("schema", "/" + "/".join(str(p) for p in x["loc"]), x["msg"]) for x in e.errors()]
+    # datamodel-codegen gives required-but-nullable keys a None default; the schema
+    # (and the TS validator) require the key itself.
+    audio = doc["audio"]
+    if "music" not in audio:
+        return [_err("schema", "/audio/music", "Field required")]
+    if isinstance(audio["music"], dict) and "track" not in audio["music"]:
+        return [_err("schema", "/audio/music/track", "Field required")]
     return []
 
 

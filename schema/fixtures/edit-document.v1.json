@@ -74,6 +74,8 @@
     { "name": "asset id is not a uuid", "code": "schema", "patch": [ { "op": "replace", "path": "/assets/0/id", "value": "clip-1" } ] },
     { "name": "no assets", "code": "schema", "patch": [ { "op": "replace", "path": "/assets", "value": [] } ] },
     { "name": "wrong fps", "code": "schema", "patch": [ { "op": "replace", "path": "/fps", "value": 25 } ] },
+    { "name": "music key missing (null is how to say none)", "code": "schema", "patch": [ { "op": "remove", "path": "/audio/music" } ] },
+    { "name": "music track key missing (null lets the worker pick)", "code": "schema", "patch": [ { "op": "remove", "path": "/audio/music/track" } ] },
     { "name": "text item on a free track missing its position fields still needs duration", "code": "schema", "patch": [
       { "op": "remove", "path": "/tracks/1/items/0/duration" } ] },
     { "name": "in after out", "code": "in_not_before_out", "patch": [
