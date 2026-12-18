@@ -21,9 +21,14 @@ interface RateLimitConfig {
   prefix: string;
 }
 
+/**
+ * @param userId the authenticated Supabase user id. Call this after auth so
+ *   limits apply per user; without it the client IP is used.
+ */
 export async function rateLimit(
   req: NextRequest,
   config: RateLimitConfig,
+  userId?: string,
 ): Promise<{ allowed: boolean; response?: NextResponse }> {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -33,13 +38,11 @@ export async function rateLimit(
     return { allowed: true };
   }
 
-  // Identify user by JWT sub (from Supabase cookie) or fall back to IP
-  const userId =
-    req.cookies.get("sb-access-token")?.value?.split(".")[1] ?? // JWT payload (base64)
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "anonymous";
+  const identity =
+    (userId ? `user:${userId}` : undefined) ??
+    `ip:${req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "anonymous"}`;
 
-  const key = `rl:${config.prefix}:${userId}`;
+  const key = `rl:${config.prefix}:${identity}`;
 
   try {
     // INCR + EXPIRE in a single pipeline using Upstash REST API

@@ -1,12 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createServiceSupabase } from "@supabase/supabase-js";
-import { checkAndIncrementUsage } from "@/lib/usage";
 import { rateLimit } from "@/lib/rate-limit";
-import type { Project } from "@/types";
-
-const WORKER_URL = process.env.OPENSHORTS_SERVICE_URL!;
-const WORKER_KEY = process.env.OPENSHORTS_API_KEY ?? "flicko-dev-key";
+import { enqueueJob } from "@/lib/jobs";
 
 function serviceClient() {
   return createServiceSupabase(
@@ -17,34 +13,29 @@ function serviceClient() {
 }
 
 export async function POST(req: NextRequest) {
-  const rl = await rateLimit(req, { limit: 5, windowSecs: 60, prefix: "process" });
-  if (!rl.allowed) return rl.response!;
-
   try {
     const supabase = await createServerClient();
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+    const rl = await rateLimit(req, { limit: 5, windowSecs: 60, prefix: "process" }, user.id);
+    if (!rl.allowed) return rl.response!;
+
     const { projectId } = await req.json() as { projectId: string };
     if (!projectId) return NextResponse.json({ error: "projectId required" }, { status: 400 });
 
     const { data: project, error: pErr } = await supabase
-      .from("projects").select("*").eq("id", projectId).eq("user_id", user.id).single();
-
+      .from("projects").select("id, video_urls").eq("id", projectId).eq("user_id", user.id).single();
     if (pErr || !project) return NextResponse.json({ error: "Project not found" }, { status: 404 });
 
-    const p = project as Project;
-
-    // Tier enforcement
-    const usageCheck = await checkAndIncrementUsage(user.id);
     const svc = serviceClient();
-    if (!usageCheck.allowed) {
+    if (!project.video_urls?.length) {
       await svc.from("projects")
-        .update({ status: "failed", error_message: usageCheck.reason }).eq("id", projectId);
-      return NextResponse.json({ error: usageCheck.reason, upgradeRequired: true }, { status: 402 });
+        .update({ status: "failed", error_message: "No video files found." }).eq("id", projectId);
+      return NextResponse.json({ error: "No video files found" }, { status: 400 });
     }
 
-    // Fetch creator patterns + voice clone status in parallel
+    // Context for the edit prompt, read now and carried in the job payload.
     const [{ data: creatorPatterns }, { data: voiceClones }] = await Promise.all([
       svc.from("creator_patterns")
         .select("pattern_text, confidence, pattern_category")
@@ -57,58 +48,32 @@ export async function POST(req: NextRequest) {
         .eq("status", "ready")
         .limit(1),
     ]);
-    const hasVoiceClone = (voiceClones?.length ?? 0) > 0;
 
-    // Generate 7-hour signed URLs for the worker
-    const videoSignedUrls: string[] = [];
-    for (const path of p.video_urls) {
-      const { data: signed } = await supabase.storage.from("videos").createSignedUrl(path, 25200);
-      if (signed) videoSignedUrls.push(signed.signedUrl);
-    }
-
-    if (videoSignedUrls.length === 0) {
-      await svc.from("projects")
-        .update({ status: "failed", error_message: "No video files found." }).eq("id", projectId);
-      return NextResponse.json({ error: "No video files found" }, { status: 400 });
-    }
-
-    // Set status immediately so the UI shows EditingView right away
-    await svc.from("projects").update({ status: "transcribing" }).eq("id", projectId);
-
-    // Hand off the full pipeline to Railway — it handles all stages and updates Supabase directly.
-    // Vercel returns immediately; no long-running work happens here.
-    const workerRes = await fetch(`${WORKER_URL}/process`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${WORKER_KEY}` },
-      body: JSON.stringify({
-        video_urls:           videoSignedUrls,
-        content_context:      p.content_context,
-        desired_outcome:      p.desired_outcome,
-        target_platform:      p.target_platform,
-        audio_preference:     p.audio_preference,
-        project_id:           projectId,
-        user_id:              user.id,
-        supabase_url:         process.env.NEXT_PUBLIC_SUPABASE_URL,
-        supabase_service_key: process.env.SUPABASE_SERVICE_ROLE_KEY,
-        anthropic_api_key:    process.env.ANTHROPIC_API_KEY,
-        has_voice_clone:      hasVoiceClone,
-        creator_patterns:     creatorPatterns ?? [],
-        user_tier:            usageCheck.tier,
-        style_preset:         p.style_preset ?? null,
-        jamendo_client_id:    process.env.JAMENDO_CLIENT_ID ?? null,
-      }),
-      signal: AbortSignal.timeout(15_000),
+    // Quota, the 3-active-jobs cap and the insert happen in one transaction.
+    // Nothing is charged here: finish_job charges the edit when the first render succeeds.
+    const result = await enqueueJob(svc, {
+      userId: user.id,
+      projectId,
+      kind: "process",
+      payload: {
+        creator_patterns: creatorPatterns ?? [],
+        has_voice_clone: (voiceClones?.length ?? 0) > 0,
+      },
     });
 
-    if (!workerRes.ok) {
-      const errText = await workerRes.text();
-      await svc.from("projects")
-        .update({ status: "failed", error_message: `Worker error: ${errText.slice(0, 300)}` })
-        .eq("id", projectId);
-      return NextResponse.json({ error: "Worker failed to start" }, { status: 500 });
+    if (!result.ok) {
+      // The editor already marked the project as started; show why it did not.
+      if (result.code === "quota" || result.code === "user_cap") {
+        await svc.from("projects")
+          .update({ status: "failed", error_message: result.message }).eq("id", projectId);
+      }
+      return NextResponse.json(
+        { error: result.message, upgradeRequired: result.code === "quota" },
+        { status: result.status },
+      );
     }
 
-    return NextResponse.json({ ok: true, projectId });
+    return NextResponse.json({ ok: true, projectId, jobId: result.jobId, existing: result.existing });
   } catch (err) {
     console.error("[process route]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

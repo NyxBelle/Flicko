@@ -31,7 +31,7 @@ export default function PrivacyPage() {
       <p style={S.meta}>Last updated: June 2026</p>
 
       <p style={S.p}>
-        Flicko ("we", "our", "us") operates flicko.app. This policy explains what data we collect,
+        Flicko (&ldquo;we&rdquo;, &ldquo;our&rdquo;, &ldquo;us&rdquo;) operates flicko.app. This policy explains what data we collect,
         why we collect it, and how we protect it. If you have questions, email us at{" "}
         <a href="mailto:support@flicko.app" style={{ color: "#1fb87a" }}>support@flicko.app</a>.
       </p>
@@ -88,7 +88,7 @@ export default function PrivacyPage() {
       <p style={S.p}>Flicko is not directed at children under 16. We do not knowingly collect data from anyone under 16.</p>
 
       <h2 style={S.h2}>9. Changes to this policy</h2>
-      <p style={S.p}>If we make material changes, we will notify you by email. The "Last updated" date at the top of this page will always reflect the current version.</p>
+      <p style={S.p}>If we make material changes, we will notify you by email. The &ldquo;Last updated&rdquo; date at the top of this page will always reflect the current version.</p>
 
       <h2 style={S.h2}>10. Contact</h2>
       <p style={S.p}>

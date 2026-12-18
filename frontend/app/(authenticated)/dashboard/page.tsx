@@ -191,11 +191,8 @@ export default function DashboardPage() {
   const [patterns, setPatterns] = useState<CreatorPattern[]>([]);
   const [editsUsed, setEditsUsed] = useState(0);
   const [filter, setFilter] = useState<FilterTab>("All");
-  const [greeting, setGreeting] = useState("Good day");
 
   useEffect(() => {
-    const h = new Date().getHours();
-    setGreeting(h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening");
 
     const load = async () => {
       const supabase = createClient();
@@ -228,13 +225,16 @@ export default function DashboardPage() {
   const editsLeft = Math.max(0, limits.edits - editsUsed);
 
   const firstName = profile?.full_name?.split(" ")[0] ?? "there";
-  const dateStr = new Date().toLocaleDateString("en-US", { weekday: "long", day: "numeric", month: "long" });
+  const now = new Date();
+  const dateStr = now.toLocaleDateString("en-US", { weekday: "long", day: "numeric", month: "long" });
+  const hour = now.getHours();
+  const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
 
   const FILTER_TABS: FilterTab[] = ["All", "Ready", "Rendering", "Drafts"];
   const filtered = (projects ?? []).filter((p) => {
     if (filter === "All") return true;
     if (filter === "Ready") return p.status === "done";
-    if (filter === "Rendering") return ["transcribing","analyzing","deciding","editing","rendering"].includes(p.status);
+    if (filter === "Rendering") return ["queued","transcribing","analyzing","deciding","editing","rendering"].includes(p.status);
     if (filter === "Drafts") return p.status === "draft";
     return true;
   });
@@ -249,7 +249,8 @@ export default function DashboardPage() {
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 32, gap: 16, flexWrap: "wrap" }}>
         <div>
           <p className="eyebrow" style={{ marginBottom: 10 }}>{dateStr}</p>
-          <h1 className="display" style={{ fontSize: "clamp(32px,5vw,54px)", color: "var(--ink)" }}>
+          {/* Server and browser clocks can differ by time zone; the browser's greeting wins. */}
+          <h1 className="display" style={{ fontSize: "clamp(32px,5vw,54px)", color: "var(--ink)" }} suppressHydrationWarning>
             {greeting},{" "}
             <em className="serif-i" style={{ color: "var(--accent)" }}>{firstName}.</em>
           </h1>
