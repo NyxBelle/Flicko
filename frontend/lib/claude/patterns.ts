@@ -1,5 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@supabase/supabase-js";
+import { upgrade } from "@/lib/edit-document/upgrade";
+import { toPlan } from "@/lib/edit-document/plan";
+import type { EditDocument } from "@/types/edit-document";
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
 
@@ -11,16 +14,27 @@ function serviceClient() {
   );
 }
 
+/** The settings of a project's current version, in the old field names the prompt uses. */
+function headPlan(head: unknown): Record<string, unknown> | null {
+  const row = (Array.isArray(head) ? head[0] : head) as { document?: unknown } | null;
+  if (!row?.document) return null;
+  try {
+    return toPlan(upgrade(row.document) as EditDocument) as unknown as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 export async function generateCreatorPatterns(userId: string): Promise<void> {
   const db = serviceClient();
 
   const [{ data: projects }, { data: performances }] = await Promise.all([
     db
       .from("projects")
-      .select("id, target_platform, edit_decisions, title")
+      .select("id, target_platform, title, head:edit_versions!projects_head_version_id_fkey(document)")
       .eq("user_id", userId)
       .eq("status", "done")
-      .not("edit_decisions", "is", null)
+      .not("head_version_id", "is", null)
       .order("created_at", { ascending: false })
       .limit(20),
     db
@@ -37,7 +51,7 @@ export async function generateCreatorPatterns(userId: string): Promise<void> {
 
   const projectSummaries = projects.map((p) => {
     const perf = perfMap.get(p.id);
-    const ed = p.edit_decisions as Record<string, unknown> | null;
+    const ed = headPlan(p.head);
     return {
       platform: p.target_platform,
       pacing: ed?.pacing ?? null,

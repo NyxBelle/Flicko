@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://flicko.app/schema/edit-document.v1.json",
+  "title": "EditDocument",
+  "description": "Flicko edit document, schema version 1 (roadmap P0.5). One immutable row of public.edit_versions holds one document. Times are integer frames at `fps` (30). Source times (clip in/out, caption words) are frames on the asset's own mezzanine timeline; output times (text start) are frames on the rendered video. Generated types: frontend/types/edit-document.ts and backend/edit_document.py (CI fails if they are stale). Rules JSON Schema cannot express (in < out, out within the asset, unique ids, references) are checked by the semantic validators in frontend/lib/edit-document/validate.ts and backend/editdoc.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "fps", "canvas", "assets", "tracks", "captions", "audio", "notes"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "fps": { "const": 30 },
+    "canvas": { "$ref": "#/$defs/Canvas" },
+    "assets": {
+      "description": "Every media_assets row of the project, in upload order.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/Asset" }
+    },
+    "tracks": {
+      "description": "tracks[0] is the main track: {type: video, layout: sequence}, whose clips play back to back in array order, so output positions are implicit. Every other track has layout free: each item carries an explicit output start frame. v1 renders free tracks of type text only; music, sfx and video overlay tracks are reserved and must be empty.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/SequenceTrack" },
+          { "$ref": "#/$defs/FreeTrack" }
+        ]
+      }
+    },
+    "captions": { "$ref": "#/$defs/Captions" },
+    "audio": { "$ref": "#/$defs/Audio" },
+    "notes": { "$ref": "#/$defs/Notes" },
+    "grade": { "$ref": "#/$defs/Grade" }
+  },
+  "$defs": {
+    "Id": {
+      "title": "Id",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "Uuid": {
+      "title": "Uuid",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "Frame": { "type": "integer", "minimum": 0 },
+    "Canvas": {
+      "title": "Canvas",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "platform"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "platform": { "enum": ["tiktok", "reels", "shorts", "linkedin", "youtube"] }
+      }
+    },
+    "Asset": {
+      "title": "Asset",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "duration_frames", "source_fps", "has_audio"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Uuid", "description": "public.media_assets id." },
+        "duration_frames": { "type": "integer", "minimum": 1 },
+        "source_fps": { "type": "number", "minimum": 0, "description": "Frame rate of the upload before normalisation (0 when unknown)." },
+        "has_audio": { "type": "boolean" }
+      }
+    },
+    "SequenceTrack": {
+      "title": "SequenceTrack",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "layout", "clips"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "type": { "const": "video" },
+        "layout": { "const": "sequence" },
+        "clips": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Clip" } }
+      }
+    },
+    "Clip": {
+      "title": "Clip",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "asset_id", "in", "out", "speed", "zoom", "crop"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "asset_id": { "$ref": "#/$defs/Uuid" },
+        "in": { "$ref": "#/$defs/Frame", "description": "First source frame, inclusive." },
+        "out": { "$ref": "#/$defs/Frame", "description": "Last source frame, exclusive. in < out <= asset duration_frames." },
+        "speed": { "type": "number", "minimum": 0.25, "maximum": 4 },
+        "zoom": { "enum": ["none", "ken_burns"] },
+        "crop": { "$ref": "#/$defs/Crop" },
+        "transition_in": { "$ref": "#/$defs/Transition", "description": "How this clip enters from the previous one. Absent on the first clip." },
+        "speed_ramp": { "$ref": "#/$defs/SpeedRamp" },
+        "meta": { "$ref": "#/$defs/ClipMeta" }
+      }
+    },
+    "Crop": {
+      "title": "Crop",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["face", "center", "fit"], "description": "face: 9:16 slice centred on the detected face; center: centred slice; fit: scale and pad, no crop." },
+        "keyframes": {
+          "description": "Reserved (P1.8): explicit crop centres. Not rendered in v1.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/CropKeyframe" }
+        }
+      }
+    },
+    "CropKeyframe": {
+      "title": "CropKeyframe",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frame", "x"],
+      "properties": {
+        "frame": { "$ref": "#/$defs/Frame" },
+        "x": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "Transition": {
+      "title": "Transition",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "frames"],
+      "properties": {
+        "type": { "enum": ["cut", "fade", "zoom", "swipe"] },
+        "frames": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SpeedRamp": {
+      "title": "SpeedRamp",
+      "description": "Reserved (P1.9): speed keyframes across the clip. Not rendered in v1.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keyframes"],
+      "properties": {
+        "keyframes": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["frame", "speed"],
+            "properties": {
+              "frame": { "$ref": "#/$defs/Frame" },
+              "speed": { "type": "number", "minimum": 0.25, "maximum": 4 }
+            }
+          }
+        }
+      }
+    },
+    "ClipMeta": {
+      "title": "ClipMeta",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "beat_id": { "type": "string", "maxLength": 64, "description": "Reserved (P1.4): the storyboard beat this clip serves." },
+        "reason": { "type": "string", "maxLength": 2000, "description": "Why the planner chose this clip." }
+      }
+    },
+    "FreeTrack": {
+      "title": "FreeTrack",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "layout", "items"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "type": { "enum": ["text", "music", "sfx", "video"] },
+        "layout": { "const": "free" },
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/TextItem" },
+              { "$ref": "#/$defs/AudioItem" }
+            ]
+          }
+        }
+      }
+    },
+    "TextItem": {
+      "title": "TextItem",
+      "description": "Text on screen. Placed either at an output frame (start) or relative to a clip (anchor); exactly one of the two.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "text", "duration"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "kind": { "enum": ["hook"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "duration": { "type": "integer", "minimum": 1 },
+        "start": { "$ref": "#/$defs/Frame", "description": "Output frame." },
+        "anchor": { "$ref": "#/$defs/Anchor" }
+      }
+    },
+    "Anchor": {
+      "title": "Anchor",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clip_id", "offset"],
+      "properties": {
+        "clip_id": { "$ref": "#/$defs/Id" },
+        "offset": { "$ref": "#/$defs/Frame", "description": "Output frames after the clip starts." }
+      }
+    },
+    "AudioItem": {
+      "title": "AudioItem",
+      "description": "Reserved (P1.7): a music or sound-effect clip on a free track. Not rendered in v1.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source", "start", "in", "out"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "source": { "$ref": "#/$defs/MusicTrackRef" },
+        "start": { "$ref": "#/$defs/Frame", "description": "Output frame where the item begins." },
+        "in": { "$ref": "#/$defs/Frame" },
+        "out": { "$ref": "#/$defs/Frame" },
+        "gain_db": { "type": "number", "minimum": -60, "maximum": 12 }
+      }
+    },
+    "MusicTrackRef": {
+      "title": "MusicTrackRef",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "ref"],
+      "properties": {
+        "source": { "enum": ["jamendo", "bucket"] },
+        "ref": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "title": { "type": "string", "maxLength": 300 }
+      }
+    },
+    "Captions": {
+      "title": "Captions",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["style", "color", "words"],
+      "properties": {
+        "style": { "enum": ["bold_center", "minimal_bottom", "viral_highlight", "professional", "none"] },
+        "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "words": {
+          "description": "Transcript words of the assets the clips use, on each asset's own timeline. A word shows when a clip covers its frame.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/Word" }
+        },
+        "hidden": {
+          "description": "Ids of words not to show.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/Id" }
+        }
+      }
+    },
+    "Word": {
+      "title": "Word",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text", "asset_id", "frame", "end_frame"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "text": { "type": "string", "maxLength": 200 },
+        "asset_id": { "$ref": "#/$defs/Uuid" },
+        "frame": { "$ref": "#/$defs/Frame" },
+        "end_frame": { "$ref": "#/$defs/Frame" }
+      }
+    },
+    "Audio": {
+      "title": "Audio",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["original", "music"],
+      "properties": {
+        "original": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mute", "denoise"],
+          "properties": {
+            "mute": { "type": "boolean" },
+            "denoise": { "type": "boolean" }
+          }
+        },
+        "music": {
+          "description": "Background music under the whole edit, or null for none. track null: the worker picks one at render time and saves the pick with the render.",
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/Music" }
+          ]
+        }
+      }
+    },
+    "Music": {
+      "title": "Music",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["energy_level", "track"],
+      "properties": {
+        "energy_level": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "track": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/MusicTrackRef" }
+          ]
+        },
+        "gain_db": { "type": "number", "minimum": -60, "maximum": 12, "description": "Reserved: not applied in v1." }
+      }
+    },
+    "Notes": {
+      "title": "Notes",
+      "description": "The planner's reasoning. Shown in the UI; the renderer ignores it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pacing", "energy_level", "rationale"],
+      "properties": {
+        "pacing": { "enum": ["slow", "medium", "fast", "very_fast"] },
+        "energy_level": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "rationale": { "type": "string", "maxLength": 5000 },
+        "editorial_note": { "type": "string", "maxLength": 2000 },
+        "energy_arc": { "type": "string", "maxLength": 2000 },
+        "suggested_title": { "type": "string", "maxLength": 300 },
+        "content_type": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "Grade": {
+      "title": "Grade",
+      "description": "Reserved (P1.6): colour grade. Not rendered in v1.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset"],
+      "properties": {
+        "preset": { "enum": ["none", "normalize", "warm", "moody", "bright_clean", "cinematic"] }
+      }
+    }
+  }
+}

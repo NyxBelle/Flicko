@@ -1,0 +1,127 @@
+{
+  "description": "Shared fixtures for the edit document validators. CI runs every case through both backend/editdoc.py (Pydantic + semantic rules) and frontend/lib/edit-document/validate.ts. Each case applies `patch` (JSON Patch: add, replace, remove) to `base`. Invalid cases name the error code the validator must report; 'schema' means the structural check fails.",
+  "base": {
+    "schema_version": 1,
+    "fps": 30,
+    "canvas": { "width": 1080, "height": 1920, "platform": "tiktok" },
+    "assets": [
+      { "id": "11111111-1111-4111-8111-111111111111", "duration_frames": 300, "source_fps": 29.97, "has_audio": true },
+      { "id": "22222222-2222-4222-8222-222222222222", "duration_frames": 150, "source_fps": 60, "has_audio": true }
+    ],
+    "tracks": [
+      {
+        "id": "main",
+        "type": "video",
+        "layout": "sequence",
+        "clips": [
+          { "id": "c1", "asset_id": "11111111-1111-4111-8111-111111111111", "in": 30, "out": 120, "speed": 1, "zoom": "none", "crop": { "mode": "face" } },
+          { "id": "c2", "asset_id": "22222222-2222-4222-8222-222222222222", "in": 0, "out": 90, "speed": 0.5, "zoom": "ken_burns", "crop": { "mode": "face" },
+            "transition_in": { "type": "fade", "frames": 9 }, "meta": { "reason": "reaction shot" } }
+        ]
+      },
+      {
+        "id": "text",
+        "type": "text",
+        "layout": "free",
+        "items": [ { "id": "hook", "kind": "hook", "text": "Wait for it", "duration": 75, "start": 0 } ]
+      }
+    ],
+    "captions": {
+      "style": "bold_center",
+      "color": "#FFE500",
+      "words": [
+        { "id": "a0w0", "text": "Hello", "asset_id": "11111111-1111-4111-8111-111111111111", "frame": 30, "end_frame": 40 },
+        { "id": "a1w0", "text": "wow", "asset_id": "22222222-2222-4222-8222-222222222222", "frame": 10, "end_frame": 20 }
+      ],
+      "hidden": []
+    },
+    "audio": {
+      "original": { "mute": false, "denoise": true },
+      "music": { "energy_level": 3, "track": null }
+    },
+    "notes": { "pacing": "fast", "energy_level": 3, "rationale": "Fixture." }
+  },
+  "valid": [
+    { "name": "base", "patch": [] },
+    { "name": "no music", "patch": [ { "op": "replace", "path": "/audio/music", "value": null } ] },
+    { "name": "music track already picked", "patch": [
+      { "op": "replace", "path": "/audio/music/track", "value": { "source": "jamendo", "ref": "https://example.com/t.mp3", "title": "Song" } } ] },
+    { "name": "hook anchored to a clip", "patch": [
+      { "op": "replace", "path": "/tracks/1/items/0", "value": { "id": "hook", "kind": "hook", "text": "Wait for it", "duration": 75, "anchor": { "clip_id": "c2", "offset": 5 } } } ] },
+    { "name": "no text track", "patch": [ { "op": "remove", "path": "/tracks/1" } ] },
+    { "name": "reserved fields filled", "patch": [
+      { "op": "add", "path": "/tracks/0/clips/0/meta", "value": { "beat_id": "beat-1", "reason": "hook" } },
+      { "op": "add", "path": "/tracks/0/clips/0/speed_ramp", "value": { "keyframes": [ { "frame": 0, "speed": 1 }, { "frame": 30, "speed": 0.5 } ] } },
+      { "op": "add", "path": "/tracks/0/clips/0/crop/keyframes", "value": [ { "frame": 0, "x": 0.5 } ] },
+      { "op": "add", "path": "/grade", "value": { "preset": "none" } },
+      { "op": "add", "path": "/audio/music/gain_db", "value": -6 },
+      { "op": "add", "path": "/tracks/-", "value": { "id": "music", "type": "music", "layout": "free", "items": [
+        { "id": "m1", "source": { "source": "bucket", "ref": "high_energy.mp3" }, "start": 0, "in": 0, "out": 300, "gain_db": -12 } ] } },
+      { "op": "add", "path": "/tracks/-", "value": { "id": "sfx", "type": "sfx", "layout": "free", "items": [] } },
+      { "op": "add", "path": "/tracks/-", "value": { "id": "overlay", "type": "video", "layout": "free", "items": [] } } ] },
+    { "name": "hidden caption word", "patch": [ { "op": "replace", "path": "/captions/hidden", "value": ["a1w0"] } ] },
+    { "name": "landscape fit crop", "patch": [
+      { "op": "replace", "path": "/canvas", "value": { "width": 1920, "height": 1080, "platform": "youtube" } },
+      { "op": "replace", "path": "/tracks/0/clips/0/crop", "value": { "mode": "fit" } } ] }
+  ],
+  "invalid": [
+    { "name": "missing captions", "code": "schema", "patch": [ { "op": "remove", "path": "/captions" } ] },
+    { "name": "unknown field", "code": "schema", "patch": [ { "op": "add", "path": "/tracks/0/clips/0/foo", "value": 1 } ] },
+    { "name": "speed too high", "code": "schema", "patch": [ { "op": "replace", "path": "/tracks/0/clips/0/speed", "value": 10 } ] },
+    { "name": "fractional frame", "code": "schema", "patch": [ { "op": "replace", "path": "/tracks/0/clips/0/in", "value": 30.5 } ] },
+    { "name": "frame given as a string", "code": "schema", "patch": [ { "op": "replace", "path": "/tracks/0/clips/0/in", "value": "30" } ] },
+    { "name": "bad caption colour", "code": "schema", "patch": [ { "op": "replace", "path": "/captions/color", "value": "yellow" } ] },
+    { "name": "asset id is not a uuid", "code": "schema", "patch": [ { "op": "replace", "path": "/assets/0/id", "value": "clip-1" } ] },
+    { "name": "no assets", "code": "schema", "patch": [ { "op": "replace", "path": "/assets", "value": [] } ] },
+    { "name": "wrong fps", "code": "schema", "patch": [ { "op": "replace", "path": "/fps", "value": 25 } ] },
+    { "name": "text item on a free track missing its position fields still needs duration", "code": "schema", "patch": [
+      { "op": "remove", "path": "/tracks/1/items/0/duration" } ] },
+    { "name": "in after out", "code": "in_not_before_out", "patch": [
+      { "op": "replace", "path": "/tracks/0/clips/0/in", "value": 120 },
+      { "op": "replace", "path": "/tracks/0/clips/0/out", "value": 30 } ] },
+    { "name": "empty clip", "code": "in_not_before_out", "patch": [ { "op": "replace", "path": "/tracks/0/clips/0/out", "value": 30 } ] },
+    { "name": "out past the asset", "code": "out_of_range", "patch": [ { "op": "replace", "path": "/tracks/0/clips/1/out", "value": 151 } ] },
+    { "name": "duplicate clip id", "code": "duplicate_id", "patch": [ { "op": "replace", "path": "/tracks/0/clips/1/id", "value": "c1" } ] },
+    { "name": "word id clashes with a clip id", "code": "duplicate_id", "patch": [ { "op": "replace", "path": "/captions/words/0/id", "value": "c1" } ] },
+    { "name": "duplicate asset", "code": "duplicate_id", "patch": [
+      { "op": "add", "path": "/assets/-", "value": { "id": "11111111-1111-4111-8111-111111111111", "duration_frames": 10, "source_fps": 30, "has_audio": false } } ] },
+    { "name": "clip uses an undeclared asset", "code": "unknown_asset", "patch": [
+      { "op": "replace", "path": "/tracks/0/clips/0/asset_id", "value": "33333333-3333-4333-8333-333333333333" } ] },
+    { "name": "caption word from an undeclared asset", "code": "unknown_asset", "patch": [
+      { "op": "replace", "path": "/captions/words/0/asset_id", "value": "33333333-3333-4333-8333-333333333333" } ] },
+    { "name": "caption word from an asset no clip uses", "code": "caption_asset_unused", "patch": [
+      { "op": "add", "path": "/assets/-", "value": { "id": "33333333-3333-4333-8333-333333333333", "duration_frames": 90, "source_fps": 30, "has_audio": true } },
+      { "op": "add", "path": "/captions/words/-", "value": { "id": "a2w0", "text": "unused", "asset_id": "33333333-3333-4333-8333-333333333333", "frame": 0, "end_frame": 5 } } ] },
+    { "name": "caption word ends before it starts", "code": "word_frames", "patch": [ { "op": "replace", "path": "/captions/words/0/end_frame", "value": 20 } ] },
+    { "name": "caption word past the asset", "code": "out_of_range", "patch": [
+      { "op": "replace", "path": "/captions/words/1/frame", "value": 160 },
+      { "op": "replace", "path": "/captions/words/1/end_frame", "value": 170 } ] },
+    { "name": "hidden word does not exist", "code": "unknown_id", "patch": [ { "op": "replace", "path": "/captions/hidden", "value": ["nope"] } ] },
+    { "name": "main track is not first", "code": "main_track", "patch": [
+      { "op": "move_first_to_end", "path": "/tracks" } ] },
+    { "name": "two sequence tracks", "code": "main_track", "patch": [
+      { "op": "add", "path": "/tracks/-", "value": { "id": "main2", "type": "video", "layout": "sequence", "clips": [
+        { "id": "c9", "asset_id": "11111111-1111-4111-8111-111111111111", "in": 0, "out": 10, "speed": 1, "zoom": "none", "crop": { "mode": "face" } } ] } } ] },
+    { "name": "text placed twice", "code": "text_position", "patch": [
+      { "op": "add", "path": "/tracks/1/items/0/anchor", "value": { "clip_id": "c1", "offset": 0 } } ] },
+    { "name": "text placed nowhere", "code": "text_position", "patch": [ { "op": "remove", "path": "/tracks/1/items/0/start" } ] },
+    { "name": "text anchored to a missing clip", "code": "unknown_id", "patch": [
+      { "op": "replace", "path": "/tracks/1/items/0", "value": { "id": "hook", "kind": "hook", "text": "Hi", "duration": 75, "anchor": { "clip_id": "c7", "offset": 0 } } } ] },
+    { "name": "transition on the first clip", "code": "transition_first", "patch": [
+      { "op": "add", "path": "/tracks/0/clips/0/transition_in", "value": { "type": "fade", "frames": 9 } } ] },
+    { "name": "audio item on a text track", "code": "track_item_type", "patch": [
+      { "op": "add", "path": "/tracks/1/items/-", "value": { "id": "m1", "source": { "source": "bucket", "ref": "a.mp3" }, "start": 0, "in": 0, "out": 30 } } ] },
+    { "name": "item on a video overlay track", "code": "track_item_type", "patch": [
+      { "op": "add", "path": "/tracks/-", "value": { "id": "overlay", "type": "video", "layout": "free", "items": [
+        { "id": "t2", "kind": "hook", "text": "Hi", "duration": 10, "start": 0 } ] } } ] },
+    { "name": "music item with in after out", "code": "in_not_before_out", "patch": [
+      { "op": "add", "path": "/tracks/-", "value": { "id": "music", "type": "music", "layout": "free", "items": [
+        { "id": "m1", "source": { "source": "bucket", "ref": "a.mp3" }, "start": 0, "in": 50, "out": 10 } ] } } ] }
+  ],
+  "upgrade": [
+    { "name": "v1 is returned unchanged", "patch": [] },
+    { "name": "missing schema_version is refused", "code": "version", "patch": [ { "op": "remove", "path": "/schema_version" } ] },
+    { "name": "a newer version is refused", "code": "version", "patch": [ { "op": "replace", "path": "/schema_version", "value": 2 } ] },
+    { "name": "version 0 is refused", "code": "version", "patch": [ { "op": "replace", "path": "/schema_version", "value": 0 } ] }
+  ]
+}

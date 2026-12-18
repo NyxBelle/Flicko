@@ -116,6 +116,9 @@ export interface Project {
   target_platform: TargetPlatform;
   audio_preference: AudioTreatment;
   status: ProjectStatus;
+  /** Current edit version (public.edit_versions, P0.5). */
+  head_version_id: string | null;
+  /** @deprecated pre-P0.5 decision; no longer written, dropped in P0.8. */
   edit_decisions: EditDecision | null;
   transcript: string | null;
   video_urls: string[];
@@ -124,6 +127,7 @@ export interface Project {
   hyperframes_job_id: string | null;
   error_message: string | null;
   style_preset?: StylePreset;
+  /** @deprecated pre-P0.5; refine feedback now lives on edit_versions. */
   refinement_history?: RefinementEntry[];
   created_at: string;
   updated_at: string;

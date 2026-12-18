@@ -32,6 +32,50 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Edit document tests (shared fixtures, TS validator, planner adapter)
+        run: npx --yes tsx@4 scripts/test-edit-document.ts
+
+  codegen:
+    name: Codegen — edit document types match the schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Frontend copy of the schema is identical
+        run: cmp schema/edit-document.v1.json frontend/types/edit-document.schema.json
+
+      - name: Generate
+        run: |
+          mkdir -p /tmp/gen
+          npx --yes -p json-schema-to-typescript@15.0.4 json2ts \
+            -i schema/edit-document.v1.json -o /tmp/gen/edit-document.ts
+          pip install "datamodel-code-generator==0.26.5"
+          datamodel-codegen --input schema/edit-document.v1.json --input-file-type jsonschema \
+            --output-model-type pydantic_v2.BaseModel --extra-fields forbid --use-annotated \
+            --use-title-as-name --target-python-version 3.11 --disable-timestamp \
+            --output /tmp/gen/edit_document.py
+
+      - name: Generated files are committed
+        run: |
+          status=0
+          for pair in "edit-document.ts:frontend/types/edit-document.ts" "edit_document.py:backend/edit_document.py"; do
+            gen="/tmp/gen/${pair%%:*}"; committed="${pair#*:}"
+            if ! diff -u "$committed" "$gen"; then
+              echo "::error file=$committed::out of date with schema/edit-document.v1.json; generated file follows"
+              echo "----- BEGIN $committed -----"; cat "$gen"; echo "----- END $committed -----"
+              status=1
+            fi
+          done
+          exit $status
+
   backend:
     name: Backend — syntax check
     runs-on: ubuntu-latest
@@ -58,7 +102,7 @@ jobs:
           python-version: "3.11"
 
       - name: Check Python syntax
-        run: python -m py_compile backend/flicko_worker.py backend/ingest.py backend/jobqueue.py backend/procs.py
+        run: python -m py_compile backend/flicko_worker.py backend/ingest.py backend/jobqueue.py backend/procs.py backend/editdoc.py backend/doc_compile.py backend/edit_document.py backend/legacy_worker.py
 
       - name: Install core deps
         run: pip install fastapi pydantic pytest requests "psycopg[binary]"
@@ -70,7 +114,7 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Tests (ingest, job queue consumer, queue SQL)
+      - name: Tests (ingest, job queue, queue SQL, edit document)
         working-directory: backend
         env:
           FLICKO_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres

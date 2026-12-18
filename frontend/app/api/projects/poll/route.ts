@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import type { EditDecision } from "@/types";
+import type { EditDocument } from "@/types/edit-document";
+import { decisionView, listVersions, loadHead } from "@/lib/edit-document/versions";
 
 export async function GET(req: NextRequest) {
   try {
@@ -21,7 +24,7 @@ export async function GET(req: NextRequest) {
 
     const { data: project, error } = await supabase
       .from("projects")
-      .select("id, status, edit_decisions, render_url, error_message, updated_at")
+      .select("id, status, head_version_id, render_url, error_message, updated_at")
       .eq("id", projectId)
       .eq("user_id", user.id)
       .single();
@@ -37,7 +40,23 @@ export async function GET(req: NextRequest) {
       queueAhead = typeof ahead === "number" ? ahead : null;
     }
 
-    return NextResponse.json({ ...project, queue_ahead: queueAhead });
+    // The current edit and its history (RLS: owners read their own versions).
+    let editDocument: EditDocument | null = null;
+    let editDecisions: EditDecision | null = null;
+    if (project.head_version_id) {
+      const head = await loadHead(supabase, project.head_version_id);
+      editDocument = head.document;
+      editDecisions = decisionView(head.document);
+    }
+    const versions = await listVersions(supabase, projectId);
+
+    return NextResponse.json({
+      ...project,
+      edit_document: editDocument,
+      edit_decisions: editDecisions,
+      versions,
+      queue_ahead: queueAhead,
+    });
   } catch (err) {
     console.error("[Poll route error]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

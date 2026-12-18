@@ -16,13 +16,13 @@ import os, uuid, json, tempfile, shutil, subprocess, threading, traceback, time,
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, Optional
 from urllib.parse import quote
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ValidationError
-
+import doc_compile
+import editdoc
 import ingest
 import jobqueue
 import procs
@@ -129,7 +129,7 @@ def _sb_headers(key: str) -> dict:
 
 _PROJECT_FIELDS = (
     "id,user_id,content_context,desired_outcome,target_platform,audio_preference,"
-    "style_preset,video_urls,edit_decisions"
+    "style_preset,video_urls,head_version_id"
 )
 
 
@@ -200,7 +200,7 @@ def _build_runner() -> Optional["jobqueue.Runner"]:
         {"process": _handle_process, "render": _handle_render},
         _worker_id(),
         concurrency=WORKER_CONCURRENCY,
-        permanent=(PermanentError, ingest.IngestError, ValidationError),
+        permanent=(PermanentError, ingest.IngestError),
         describe=_user_error_message,
     )
 
@@ -251,34 +251,6 @@ def _sweep_orphaned_media(sb_url: str, sb_key: str) -> None:
     d.raise_for_status()
     print(f"[maintenance] deleted {len(rows)} orphaned media asset(s)")
 
-
-
-# ─── Pydantic models ──────────────────────────────────────────────────────────
-
-class Segment(BaseModel):
-    start: float
-    end: float
-    order: int
-    reason: str
-    speed: Optional[float] = 1.0  # 0.5 = slow-mo, 1.0 = normal, 2.0 = double speed
-    zoom_in: Optional[bool] = False  # slow Ken Burns zoom for key moments
-
-
-class EditDecision(BaseModel):
-    segments: List[Segment]
-    pacing: str
-    transition_type: str
-    audio_treatment: str
-    caption_style: str
-    energy_level: int
-    hook_moment: float
-    rationale: str
-    editorial_note: Optional[str] = None
-    energy_arc: Optional[str] = None
-    suggested_title: Optional[str] = None
-    hook_text: Optional[str] = None
-    mute_original: bool = False
-    caption_color: Optional[str] = None
 
 
 # ─── Supabase Storage ─────────────────────────────────────────────────────────
@@ -340,10 +312,21 @@ def _download(url: str, dest: str) -> None:
 
 @dataclass
 class Source:
-    """One uploaded clip, ready to cut: mezzanine, its MediaInfo and the 540p proxy."""
+    """One uploaded clip, ready to cut: mezzanine, its MediaInfo, the 540p proxy and its media_assets id."""
     path: str
     info: ingest.MediaInfo
     proxy: str
+    asset_id: str = ""
+    source_fps: float = 0.0
+
+    def as_asset(self) -> dict:
+        """The clip as an edit document asset."""
+        return {
+            "id": self.asset_id,
+            "duration_frames": max(1, editdoc.frames(self.info.duration)),
+            "source_fps": round(float(self.source_fps or 0), 3),
+            "has_audio": bool(self.info.has_audio),
+        }
 
 
 def _asset_key(source_path: str) -> str:
@@ -354,15 +337,19 @@ def _stored_assets(sb_url: str, sb_key: str, project_id: str) -> dict:
     r = requests.get(
         f"{sb_url}/rest/v1/media_assets",
         headers=_sb_headers(sb_key),
-        params={"project_id": f"eq.{project_id}", "select": "source_path,mezzanine_path,proxy_path,info"},
+        params={"project_id": f"eq.{project_id}",
+                "select": "id,source_path,mezzanine_path,proxy_path,info,source_fps"},
         timeout=15,
     )
     r.raise_for_status()
     return {row["source_path"]: row for row in r.json()}
 
 
-def _save_asset(sb_url: str, sb_key: str, project: dict, source_path: str, src: Source) -> None:
-    """Upload the mezzanine and proxy to the media bucket and record them in media_assets."""
+def _save_asset(sb_url: str, sb_key: str, project: dict, source_path: str, src: Source) -> str:
+    """
+    Upload the mezzanine and proxy to the media bucket, record them in media_assets
+    and return the row id. Edit documents reference clips by this id.
+    """
     key = f"{project['user_id']}/{project['id']}/{_asset_key(source_path)}"
     mezz_path = f"{key}/mezzanine.mp4"
     proxy_path = f"{key}/proxy_{ingest.PROXY_HEIGHT}p.mp4"
@@ -370,8 +357,8 @@ def _save_asset(sb_url: str, sb_key: str, project: dict, source_path: str, src: 
     _storage_upload(sb_url, sb_key, MEDIA_BUCKET, proxy_path, src.proxy)
     r = requests.post(
         f"{sb_url}/rest/v1/media_assets",
-        headers={**_sb_headers(sb_key), "Prefer": "resolution=merge-duplicates,return=minimal"},
-        params={"on_conflict": "project_id,source_path"},
+        headers={**_sb_headers(sb_key), "Prefer": "resolution=merge-duplicates,return=representation"},
+        params={"on_conflict": "project_id,source_path", "select": "id"},
         json={
             "project_id": project["id"],
             "user_id": project["user_id"],
@@ -379,7 +366,24 @@ def _save_asset(sb_url: str, sb_key: str, project: dict, source_path: str, src: 
             "mezzanine_path": mezz_path,
             "proxy_path": proxy_path,
             "info": asdict(src.info),
+            "source_fps": src.source_fps,
         },
+        timeout=15,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    if not rows or not rows[0].get("id"):
+        raise RuntimeError("media_assets insert returned no id")
+    return rows[0]["id"]
+
+
+def _save_asset_words(sb_url: str, sb_key: str, asset_id: str, words: list) -> None:
+    """Per-clip transcript words ({text, frame, end_frame}), read by refine."""
+    r = requests.patch(
+        f"{sb_url}/rest/v1/media_assets",
+        headers={**_sb_headers(sb_key), "Prefer": "return=minimal"},
+        params={"id": f"eq.{asset_id}"},
+        json={"words": words},
         timeout=15,
     )
     r.raise_for_status()
@@ -392,17 +396,14 @@ def _ingest_sources(project: dict, work: str) -> list:
     The first time, each clip is downloaded from the videos bucket, converted to a
     mezzanine (ingest.py) with a 540p proxy, and both are stored in the media
     bucket. Retries and re-renders download those instead of converting again.
-    Storing is best effort: if it fails, the job carries on with the local files.
+    Storing is required: edit documents reference clips by their media_assets id,
+    so a failed save fails this attempt (transient: the job retries).
     """
     sb_url, sb_key = _supabase_creds()
     paths = project.get("video_urls") or []
     if not paths:
         raise ingest.IngestError("No video files were provided.")
-    try:
-        stored = _stored_assets(sb_url, sb_key, project["id"])
-    except Exception as e:
-        print(f"[ingest] could not read stored assets, converting from scratch: {e}")
-        stored = {}
+    stored = _stored_assets(sb_url, sb_key, project["id"])
 
     out = []
     for i, source_path in enumerate(paths):
@@ -415,7 +416,9 @@ def _ingest_sources(project: dict, work: str) -> list:
             try:
                 _storage_download(sb_url, sb_key, MEDIA_BUCKET, row["mezzanine_path"], mezz)
                 _storage_download(sb_url, sb_key, MEDIA_BUCKET, row["proxy_path"], proxy)
-                out.append(Source(mezz, ingest.MediaInfo(**row["info"]), proxy))
+                info = ingest.MediaInfo(**row["info"])
+                fps = row.get("source_fps") or info.source_fps or 0.0
+                out.append(Source(mezz, info, proxy, asset_id=row["id"], source_fps=float(fps)))
                 print(f"[ingest] {label}: reused stored mezzanine")
                 continue
             except Exception as e:
@@ -430,11 +433,8 @@ def _ingest_sources(project: dict, work: str) -> list:
         except OSError:
             pass
         ingest.make_video_proxy(mezz, proxy)
-        src = Source(mezz, info, proxy)
-        try:
-            _save_asset(sb_url, sb_key, project, source_path, src)
-        except Exception as e:
-            print(f"[ingest] {label}: could not store mezzanine, continuing: {e}")
+        src = Source(mezz, info, proxy, source_fps=info.source_fps)
+        src.asset_id = _save_asset(sb_url, sb_key, project, source_path, src)
         out.append(src)
     return out
 
@@ -478,9 +478,26 @@ def _has_audio_stream(path: str) -> bool:
     return "audio" in r.stdout
 
 
-def _ffmpeg_cut(src: str, ls: float, le: float, vf_str: str, out: str, speed: float = 1.0) -> None:
+def _atempo_chain(speed: float) -> list:
+    """atempo takes 0.5..2 per filter: chain filters for 0.25..4 (0.25 = 0.5 x 0.5)."""
+    out, rest = [], speed
+    while rest < 0.5:
+        out.append("atempo=0.5")
+        rest /= 0.5
+    while rest > 2.0:
+        out.append("atempo=2.0")
+        rest /= 2.0
+    if abs(rest - 1.0) > 1e-6:
+        out.append(f"atempo={rest:.4f}")
+    return out
+
+
+def _ffmpeg_cut(src: str, ls: float, le: float, vf_str: str, out: str, speed: float = 1.0,
+                denoise: bool = True) -> None:
     speed = speed if speed and speed > 0 else 1.0
     video_filter = vf_str
+    if abs(speed - 1.0) > 1e-6:
+        video_filter = f"{vf_str},setpts={1.0 / speed:.6f}*PTS"
 
     cmd = [
         "ffmpeg", "-y",
@@ -491,23 +508,11 @@ def _ffmpeg_cut(src: str, ls: float, le: float, vf_str: str, out: str, speed: fl
 
     if _has_audio_stream(src):
         # afftdn removes broadband noise (hiss, hum, wind, AC) without audible artifacts
-        audio_filters = ["afftdn=nf=-25"]
-        if abs(speed - 1.0) > 0.05:
-            pts = 1.0 / speed
-            video_filter = f"{vf_str},setpts={pts:.4f}*PTS"
-            cmd[cmd.index("-vf") + 1] = video_filter
-            if speed <= 0.5:
-                audio_filters += ["atempo=0.5", "atempo=1.0"]
-            elif speed >= 2.0:
-                audio_filters += ["atempo=2.0"]
-            else:
-                audio_filters += [f"atempo={speed:.4f}"]
-        cmd += ["-af", ",".join(audio_filters), "-c:a", "aac", "-ar", "44100", "-ac", "2"]
+        audio_filters = (["afftdn=nf=-25"] if denoise else []) + _atempo_chain(speed)
+        if audio_filters:
+            cmd += ["-af", ",".join(audio_filters)]
+        cmd += ["-c:a", "aac", "-ar", "44100", "-ac", "2"]
     else:
-        if abs(speed - 1.0) > 0.05:
-            pts = 1.0 / speed
-            video_filter = f"{vf_str},setpts={pts:.4f}*PTS"
-            cmd[cmd.index("-vf") + 1] = video_filter
         cmd += ["-an"]
 
     cmd.append(out)
@@ -579,30 +584,7 @@ def _transcribe_local(video_path: str) -> tuple:
 
 # ─── Remotion renderer (open source) ─────────────────────────────────────────
 
-def _group_to_phrase_captions(words: list, fps: int = 30, max_words: int = 4) -> list:
-    """Group word-level timestamps into caption phrases with per-word frame offsets for karaoke highlighting."""
-    captions, buf = [], []
-    for w in words:
-        buf.append(w)
-        if len(buf) >= max_words or w["word"].endswith((".", "!", "?", ",")):
-            captions.append({
-                "text": " ".join(x["word"] for x in buf),
-                "startFrame": int(buf[0]["start"] * fps),
-                "endFrame": int(buf[-1]["end"] * fps),
-                "words": [{"word": x["word"], "startFrame": int(x["start"] * fps)} for x in buf],
-            })
-            buf = []
-    if buf:
-        captions.append({
-            "text": " ".join(x["word"] for x in buf),
-            "startFrame": int(buf[0]["start"] * fps),
-            "endFrame": int(buf[-1]["end"] * fps),
-            "words": [{"word": x["word"], "startFrame": int(x["start"] * fps)} for x in buf],
-        })
-    return captions
-
-
-def _get_music_track_jamendo(client_id: str, energy_level: int, platform: str) -> Optional[str]:
+def _get_music_track_jamendo(client_id: str, energy_level: int, platform: str) -> Optional[tuple]:
     """
     Fetch a royalty-free track from Jamendo matched to energy level + platform.
     Register at devportal.jamendo.com → create an app → copy the client_id.
@@ -656,16 +638,17 @@ def _get_music_track_jamendo(client_id: str, energy_level: int, platform: str) -
 
         tmp = tempfile.mktemp(suffix=".mp3")
         _download(audio_url, tmp)
-        print(f"[music] Jamendo: \"{chosen.get('name', '?')}\" by {chosen.get('artist_name', '?')}")
-        return tmp
+        title = f"{chosen.get('name', '?')} by {chosen.get('artist_name', '?')}"
+        print(f"[music] Jamendo: {title}")
+        return tmp, {"source": "jamendo", "ref": audio_url, "title": title[:300]}
 
     except Exception as e:
         print(f"[music] Jamendo failed: {e}")
         return None
 
 
-def _get_music_track_supabase(supabase_url: str, key: str, energy_level: int) -> Optional[str]:
-    """Fallback: fetch a track from the Supabase 'music' bucket."""
+def _get_music_track_supabase(supabase_url: str, key: str, energy_level: int) -> Optional[tuple]:
+    """Fallback: pick a track from the Supabase 'music' bucket."""
     try:
         import random
         r = requests.post(
@@ -686,33 +669,52 @@ def _get_music_track_supabase(supabase_url: str, key: str, energy_level: int) ->
         matching = [f for f in files if tier in f["name"].lower()]
         chosen = random.choice(matching if matching else files)
         track_name = chosen["name"]
-
-        r2 = requests.post(
-            f"{supabase_url}/storage/v1/object/sign/music/{track_name}",
-            headers={"Authorization": f"Bearer {key}", "apikey": key, "Content-Type": "application/json"},
-            json={"expiresIn": 3600},
-            timeout=10,
-        )
-        if not r2.ok:
+        tmp = _download_bucket_track(supabase_url, key, track_name)
+        if not tmp:
             return None
-        data = r2.json()
-        signed = data.get("signedURL") or data.get("signedUrl") or ""
-        if not signed:
-            return None
-        full_url = f"{supabase_url}{signed}" if signed.startswith("/") else signed
-
-        tmp = tempfile.mktemp(suffix=".mp3")
-        _download(full_url, tmp)
         print(f"[music] Supabase track: {track_name}")
-        return tmp
+        return tmp, {"source": "bucket", "ref": track_name, "title": track_name[:300]}
     except Exception as e:
         print(f"[music] Supabase fallback failed: {e}")
         return None
 
 
-def _get_music_track(supabase_url: str, key: str, energy_level: int, platform: str = "", duration_s: float = 30.0) -> Optional[str]:
+def _download_bucket_track(supabase_url: str, key: str, track_name: str) -> Optional[str]:
+    """Download a track from the music bucket to a temp file; None if it cannot be signed."""
+    r2 = requests.post(
+        f"{supabase_url}/storage/v1/object/sign/music/{quote(track_name)}",
+        headers={"Authorization": f"Bearer {key}", "apikey": key, "Content-Type": "application/json"},
+        json={"expiresIn": 3600},
+        timeout=10,
+    )
+    if not r2.ok:
+        return None
+    data = r2.json()
+    signed = data.get("signedURL") or data.get("signedUrl") or ""
+    if not signed:
+        return None
+    full_url = f"{supabase_url}/storage/v1{signed}" if signed.startswith("/object/") else (
+        f"{supabase_url}{signed}" if signed.startswith("/") else signed)
+    tmp = tempfile.mktemp(suffix=".mp3")
+    _download(full_url, tmp)
+    return tmp
+
+
+def _download_music(supabase_url: str, key: str, track: dict) -> str:
+    """Download a track chosen earlier ({source, ref, title}). Raises if it is gone."""
+    if track["source"] == "jamendo":
+        tmp = tempfile.mktemp(suffix=".mp3")
+        _download(track["ref"], tmp)
+        return tmp
+    tmp = _download_bucket_track(supabase_url, key, track["ref"])
+    if not tmp:
+        raise RuntimeError(f"music track {track['ref']} could not be downloaded")
+    return tmp
+
+
+def _get_music_track(supabase_url: str, key: str, energy_level: int, platform: str = "") -> Optional[tuple]:
     """
-    Get a background music track.
+    Pick a background music track: (local path, {source, ref, title}) or None.
     Priority: Jamendo API (if JAMENDO_CLIENT_ID set) → Supabase 'music' bucket (self-hosted MP3s).
     """
     jamendo_id = os.getenv("JAMENDO_CLIENT_ID", "")
@@ -777,16 +779,19 @@ def _mix_music(video_path: str, music_path: str, out_path: str, voice_vol: float
         return False
 
 
-def _run_remotion(
-    job_id: str,
-    clip_paths: list,
-    clip_durations: list,
-    captions: list,
-    ed: EditDecision,
-    platform: str,
-    out_path: str,
-    extracted_segs: Optional[list] = None,
-) -> bool:
+def _silence_audio(video_path: str, out_path: str) -> bool:
+    """Mute the original sound (audio.original.mute with no music)."""
+    try:
+        procs.run(["ffmpeg", "-y", "-i", video_path, "-af", "volume=0", "-c:v", "copy",
+                   "-c:a", "aac", "-ar", "44100", out_path], check=True, capture_output=True)
+        return os.path.exists(out_path)
+    except Exception as e:
+        print(f"[audio] Mute failed: {e}")
+        return False
+
+
+def _run_remotion(job_id: str, clip_paths: list, compiled: dict, out_path: str) -> bool:
+    """Render the cut files `clip_paths` (one per compiled cut) with FlickoVideo."""
     if not USE_REMOTION:
         return False
     if not os.path.isdir(os.path.join(RENDERER_DIR, "node_modules")):
@@ -794,8 +799,6 @@ def _run_remotion(
         return False
 
     os.makedirs(RENDERER_PUBLIC, exist_ok=True)
-    fps = 30
-    is_vertical = platform in ("tiktok", "reels", "shorts")
     prefix = job_id[:8]
 
     # Copy extracted clips into renderer/public/ so Remotion's static file server can serve them
@@ -805,20 +808,7 @@ def _run_remotion(
         shutil.copy2(path, os.path.join(RENDERER_PUBLIC, name))
         clip_names.append(name)
 
-    segs_for_clips = extracted_segs if extracted_segs and len(extracted_segs) == len(clip_names) else [None] * len(clip_names)
-    props = {
-        "clips": [
-            {"name": name, "durationInFrames": max(1, int(dur * fps)), "zoomIn": bool(seg.zoom_in) if seg else False}
-            for name, dur, seg in zip(clip_names, clip_durations, segs_for_clips)
-        ],
-        "captions": captions,
-        "captionStyle": ed.caption_style,
-        "transitionType": ed.transition_type,
-        "hookText": ed.hook_text or ed.suggested_title or "",
-        "captionColor": ed.caption_color or "#FFFFFF",
-        "width": 1080 if is_vertical else 1920,
-        "height": 1920 if is_vertical else 1080,
-    }
+    props = doc_compile.remotion_props(compiled, clip_names)
 
     # Write props to a temp file to avoid shell-escaping issues on Windows
     props_file = os.path.join(RENDERER_DIR, f"props_{prefix}.json")
@@ -985,153 +975,176 @@ def _vf_portrait_with_face(src_w: int, src_h: int, face_x: Optional[float]) -> s
 
 
 # ─── Render pipeline ──────────────────────────────────────────────────────────
+# The edit document (editdoc.py) is compiled to cuts and captions in output
+# frames (doc_compile.py); this section turns that into a video.
 
-def remap_words_to_output(tx_words: list, segs: list, seg_durations: list) -> list:
-    """
-    Map source-timeline word timestamps onto the rendered output timeline.
-
-    Each segment plays source [seg.start, seg.end) at seg.speed, so a word that
-    starts d seconds into the segment appears d / speed seconds into it on screen.
-    seg_durations are the measured on-screen durations of the extracted clips.
-    """
-    out_words = []
-    t = 0.0
-    for seg, dur in zip(segs, seg_durations):
-        speed = seg.speed if seg.speed and seg.speed > 0 else 1.0
-        for w in tx_words:
-            if seg.start <= w["start"] < seg.end:
-                start = t + (w["start"] - seg.start) / speed
-                end = t + (min(w["end"], seg.end) - seg.start) / speed
-                out_words.append({"word": w["word"], "start": start, "end": max(start, end)})
-        t += dur
-    return out_words
+# Staging only, removed before P0.5 merges: also render each first edit with the
+# pre-P0.5 code path (legacy_worker.py) and log both cut lists side by side.
+COMPARE_LEGACY = os.getenv("FLICKO_COMPARE_LEGACY", "false").lower() == "true"
 
 
-def _do_render(
+def _load_prior_render(sb_url: str, sb_key: str, version_id: str) -> dict:
+    """`resolved` of the latest render of this version ({} if none)."""
+    r = requests.get(
+        f"{sb_url}/rest/v1/edit_renders",
+        headers=_sb_headers(sb_key),
+        params={"version_id": f"eq.{version_id}", "select": "resolved",
+                "order": "created_at.desc", "limit": "1"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    return (rows[0].get("resolved") or {}) if rows else {}
+
+
+def _cut_filter(cut: dict, src: Source, platform: str, prior_faces: dict, faces: dict) -> str:
+    """FFmpeg video filter for one cut; records a newly detected face position in `faces`."""
+    if platform not in editdoc.VERTICAL or cut["crop"] == "fit":
+        return _vf(platform)
+    w, h = src.info.width, src.info.height
+    if cut["crop"] == "center":
+        return _vf_portrait_with_face(w, h, None)
+    cid = cut["clip_id"]
+    if cid in prior_faces:
+        return _vf_portrait_with_face(w, h, prior_faces[cid])
+    try:
+        # Detect on the stored 540p proxy (same timeline, far cheaper to decode);
+        # face_x is a fraction of width, so it applies to the mezzanine as-is.
+        found = _detect_subject_x_window(src.proxy, cut["start_s"], cut["end_s"])
+    except Exception as fe:
+        print(f"[reframe] {cid}: face detection failed ({fe}), using default framing")
+        return _vf(platform)
+    if found is None:  # OpenCV unavailable: same fallback as before P0.5
+        return _vf(platform)
+    faces[cid] = found[0]
+    print(f"[reframe] {cid}: face={'center fallback' if found[0] is None else f'{found[0]:.0%}'}")
+    return _vf_portrait_with_face(w, h, found[0])
+
+
+def _render_document(
     job_id: str,
-    ingested: list,
-    ed: EditDecision,
-    platform: str,
+    media: list,
+    compiled: dict,
+    prior: dict,
     project_id: str,
     user_id: str,
     supabase_url: str,
     supabase_key: str,
-    tx_words: Optional[list],
     user_tier: str = "free",
-) -> str:
+) -> dict:
     """
-    Cut, reframe and render `ingested` ([Source] from _ingest_sources) as `ed`
-    describes, upload the result to the renders bucket and return its path.
-    Raises on failure; the job runner records the outcome (finish_job).
+    Cut, reframe and render a compiled edit document, upload it to the renders
+    bucket and return {"path", "resolved"}.
+
+    `prior` is what an earlier render of the same version resolved (face positions
+    per clip, the music track): it is reused, so a version always renders the same.
     """
+    by_id = {s.asset_id: s for s in media}
+    for cut in compiled["cuts"]:
+        if cut["asset_id"] not in by_id:
+            raise PermanentError("A clip this edit uses is no longer part of the project.")
+
+    for line in doc_compile.cut_list_lines(compiled, job_id[:8]):
+        print(line)
+
+    platform = compiled["platform"]
+    prior_faces = dict(prior.get("faces") or {})
+    faces: Dict[str, Optional[float]] = {}
+    music_ref = None
     work = None
     try:
         work = tempfile.mkdtemp(prefix=f"flicko_{project_id[:8]}_r_")
 
-        # 1. Mezzanine sources (normalised: 30 fps, rotation applied, audio always present)
-        sources = [s.path for s in ingested]
-        infos = [s.info for s in ingested]
-        src_durs = [info.duration for info in infos]
-        cumul, acc = [], 0.0
-        for d in src_durs:
-            cumul.append(acc)
-            acc += d
-
-        vf_str = _vf(platform)
-        is_vertical = platform in ("tiktok", "reels", "shorts")
-
-        # 2. Extract segments in Claude's editorial order
-        segs = sorted(ed.segments, key=lambda s: s.order)
-        extracted, ext_durs, extracted_segs = [], [], []
-
-        for idx, seg in enumerate(segs):
-            gs, ge = seg.start, seg.end
+        extracted = []
+        for idx, cut in enumerate(compiled["cuts"]):
+            src = by_id[cut["asset_id"]]
             out = os.path.join(work, f"clip_{idx:04d}.mp4")
-            src_i = max(
-                (i for i in range(len(sources)) if cumul[i] <= gs),
-                default=0,
-            )
-            ls = max(0.0, gs - cumul[src_i])
-            le = min(ge - cumul[src_i], src_durs[src_i])
-            if le <= ls:
-                continue
+            vf = _cut_filter(cut, src, platform, prior_faces, faces)
+            _ffmpeg_cut(src.path, cut["start_s"], cut["end_s"], vf, out,
+                        speed=cut["speed"], denoise=compiled["denoise"])
+            if not os.path.exists(out):
+                raise RuntimeError(f"FFmpeg produced no file for {cut['clip_id']}")
+            extracted.append(out)
 
-            # For vertical output, attempt face-tracked crop per segment
-            seg_vf = vf_str
-            if is_vertical:
-                try:
-                    # Detect on the stored 540p proxy (same timeline, far cheaper to decode);
-                    # face_x is a fraction of width, so it applies to the mezzanine as-is.
-                    face_result = _detect_subject_x_window(ingested[src_i].proxy, ls, le)
-                    if face_result is not None:
-                        face_x = face_result[0]
-                        src_w, src_h = infos[src_i].width, infos[src_i].height
-                        seg_vf = _vf_portrait_with_face(src_w, src_h, face_x)
-                        label = f"{face_x:.0%}" if face_x is not None else "center fallback"
-                        print(f"[reframe] clip {idx}: face={label}")
-                except Exception as fe:
-                    print(f"[reframe] clip {idx}: face detection failed ({fe}), using default crop")
-
-            _ffmpeg_cut(sources[src_i], ls, le, seg_vf, out, speed=seg.speed or 1.0)
-            if os.path.exists(out):
-                extracted.append(out)
-                ext_durs.append(_duration(out))
-                extracted_segs.append(seg)
-
-        if not extracted:
-            raise PermanentError("None of the chosen moments fall inside your clips. Please retry the edit.")
-
-        # 3. Remap transcript words to output timeline
-        out_words = remap_words_to_output(tx_words or [], extracted_segs, ext_durs)
-
-        phrase_captions = _group_to_phrase_captions(out_words)
-
-        # 4. Render with Remotion, FFmpeg fallback
         final = os.path.join(work, "final.mp4")
         renderer_used = "remotion"
-
-        if not _run_remotion(job_id, extracted, ext_durs, phrase_captions, ed, platform, final, extracted_segs):
+        if not _run_remotion(job_id, extracted, compiled, final):
             renderer_used = "ffmpeg"
             print("[worker] Falling back to FFmpeg concat (no transitions/captions)")
             # Every clip comes from _ffmpeg_cut on a mezzanine, so all share codec,
             # frame rate and an audio track: a stream copy is safe.
             ingest.concat_copy(extracted, final)
 
-        # 4b. Mix background music when requested
-        if ed.audio_treatment in ("trending_sound", "flicko_decides"):
-            output_duration = sum(ext_durs)
-            music_path = _get_music_track(supabase_url, supabase_key, ed.energy_level, platform, duration_s=output_duration)
-            if music_path:
+        music = compiled["music"]
+        if music:
+            picked = None
+            track = music.get("track") or prior.get("music")
+            if track:
+                try:
+                    picked = (_download_music(supabase_url, supabase_key, track), track)
+                except Exception as e:
+                    print(f"[music] could not fetch {track.get('title')!r} again ({e}); picking another")
+            if picked is None:
+                picked = _get_music_track(supabase_url, supabase_key, music["energy_level"], platform)
+            if picked:
+                music_path, music_ref = picked
                 mixed = os.path.join(work, "final_mixed.mp4")
-                if ed.mute_original:
-                    # Chaotic footage: silence original, music at full volume
-                    success = _mix_music(final, music_path, mixed, voice_vol=0.0, music_vol=1.0)
-                    print("[worker] Chaotic footage — original audio muted, music at 100%")
+                if compiled["mute_original"]:
+                    ok = _mix_music(final, music_path, mixed, voice_vol=0.0, music_vol=1.0)
                 else:
-                    success = _mix_music(final, music_path, mixed, voice_vol=0.55, music_vol=0.22)
-                if success:
+                    ok = _mix_music(final, music_path, mixed, voice_vol=0.55, music_vol=0.22)
+                if ok:
                     final = mixed
-                    print("[worker] Background music mixed in")
+                    print(f"[worker] Background music mixed in: {music_ref.get('title')}")
                 try:
                     os.remove(music_path)
                 except Exception:
                     pass
+        elif compiled["mute_original"]:
+            muted = os.path.join(work, "final_muted.mp4")
+            if _silence_audio(final, muted):
+                final = muted
 
-        # 4c. Watermark for free-tier videos
         if user_tier == "free":
             watermarked = os.path.join(work, "final_watermarked.mp4")
             if _apply_watermark(final, watermarked):
                 final = watermarked
                 print("[worker] Free-tier watermark applied")
 
-        # 5. Upload to Supabase renders bucket — path starts with user_id so RLS policy allows signed URL creation
+        # Path starts with user_id so the RLS policy allows signed URL creation.
         dest_path = f"{user_id}/{project_id}/output_{job_id[:8]}.mp4"
         _storage_upload(supabase_url, supabase_key, "renders", dest_path, final)
         print(f"[flicko-worker] render {job_id} done → {dest_path} (renderer: {renderer_used})")
-        return dest_path
+        return {"path": dest_path, "resolved": {"faces": {**prior_faces, **faces}, "music": music_ref}}
     finally:
         if work and os.path.exists(work):
             shutil.rmtree(work, ignore_errors=True)
+
+
+def _compare_with_legacy(ctx: "jobqueue.JobContext", media: list, plan: dict, tx: dict,
+                         project: dict, tier: str) -> None:
+    """Staging only: the same plan through the pre-P0.5 cutting rules and renderer."""
+    try:
+        import legacy_worker as lw
+        ed = lw.EditDecision(**plan)
+        durs = [s.info.duration for s in media]
+        cumul = [sum(durs[:i]) for i in range(len(durs))]
+        rows = []
+        for seg in sorted(ed.segments, key=lambda s: s.order):
+            src_i = max((i for i in range(len(media)) if cumul[i] <= seg.start), default=0)
+            ls = max(0.0, seg.start - cumul[src_i])
+            le = min(seg.end - cumul[src_i], durs[src_i])
+            if le > ls:
+                rows.append((src_i, ls, le, seg.speed or 1.0, "ken_burns" if seg.zoom_in else "none"))
+        print(f"[cutlist] legacy {ctx.id[:8]}: {len(rows)} cuts, transition={ed.transition_type}")
+        for k, (i, ls, le, sp, zoom) in enumerate(rows, 1):
+            print(f"[cutlist] legacy {ctx.id[:8]}: {k:>2} asset#{i + 1} {ls:8.3f}-{le:8.3f}s x{sp:<4g} {zoom}")
+        sb_url, sb_key = _supabase_creds()
+        dest = lw._do_render(f"lg{ctx.id[:6]}", media, ed, project["target_platform"], ctx.project_id,
+                             ctx.user_id, sb_url, sb_key, tx.get("words") or None, tier)
+        print(f"[compare] {ctx.id[:8]}: legacy render → {dest}")
+    except Exception as e:
+        print(f"[compare] {ctx.id[:8]}: legacy render failed: {type(e).__name__}: {e}")
 
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
@@ -1408,6 +1421,8 @@ class _PipelineOps:
     def __init__(self, project: dict, work: str) -> None:
         self.project = project
         self.work = work
+        self.plan: Optional[dict] = None  # this attempt's planner answer (staging comparison)
+        self.tx: Optional[dict] = None
 
     def ingest(self, ctx: "jobqueue.JobContext") -> list:
         return _ingest_sources(self.project, self.work)
@@ -1419,6 +1434,11 @@ class _PipelineOps:
             total += s.info.duration
         text, words = _transcribe_sources(media, self.work)
         ctx.guard.check()  # Whisper runs in-process; stop here if the lease went meanwhile
+        # Each clip keeps its own words, so refine can caption any clip later.
+        sb_url, sb_key = _supabase_creds()
+        assets = [s.as_asset() for s in media]
+        for s, clip_words in zip(media, editdoc.split_words(words, assets)):
+            _save_asset_words(sb_url, sb_key, s.asset_id, clip_words)
         return {
             "text": text or "[Transcription unavailable]",
             "words": words,
@@ -1426,12 +1446,12 @@ class _PipelineOps:
             "clip_boundaries": bounds,
         }
 
-    def decide(self, ctx: "jobqueue.JobContext", tx: dict) -> dict:
+    def decide(self, ctx: "jobqueue.JobContext", media: list, tx: dict) -> dict:
         anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not anthropic_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set on worker")
         p = self.project
-        decision = _make_edit_decision(
+        plan = _make_edit_decision(
             api_key=anthropic_key,
             transcript=tx["text"],
             content_context=p["content_context"],
@@ -1444,33 +1464,52 @@ class _PipelineOps:
             clip_boundaries=[tuple(b) for b in tx["clip_boundaries"]],
             style_preset=p.get("style_preset"),
         )
-        # Stored with the decision so re-renders keep captions without re-transcribing.
-        decision["video_duration_seconds"] = tx["duration"]
-        decision["transcript_words"] = tx["words"]
-        return decision
+        self.plan, self.tx = plan, tx
+        # Planner adapter until P0.6: Claude still answers with joined-timeline segments.
+        assets = [s.as_asset() for s in media]
+        try:
+            doc = editdoc.from_plan(plan, assets, editdoc.split_words(tx["words"], assets), p["target_platform"])
+            return editdoc.check(doc)
+        except editdoc.InvalidDocument as e:
+            if e.code == "no_clips":
+                raise PermanentError("None of the chosen moments fall inside your clips. Please retry the edit.")
+            print(f"[editdoc] planner answer gave an invalid document: {e.errors}")
+            raise PermanentError("Flicko could not turn its edit plan into a valid edit. Please retry.")
 
-    def load_decision(self, ctx: "jobqueue.JobContext") -> dict:
-        decision = self.project.get("edit_decisions")
-        if not decision:
+    def load_version(self, ctx: "jobqueue.JobContext") -> dict:
+        version_id = ctx.version_id or self.project.get("head_version_id")
+        if not version_id:
             raise PermanentError("This project has no edit to render yet.")
-        return decision
-
-    def render(self, ctx: "jobqueue.JobContext", media: list, decision: dict) -> dict:
-        ed = EditDecision(**decision)
         sb_url, sb_key = _supabase_creds()
-        dest = _do_render(
-            ctx.id,
-            media,
-            ed,
-            self.project["target_platform"],
-            ctx.project_id,
-            ctx.user_id,
-            sb_url,
-            sb_key,
-            decision.get("transcript_words") or None,
-            _fetch_tier(ctx.user_id),
+        r = requests.get(
+            f"{sb_url}/rest/v1/edit_versions",
+            headers=_sb_headers(sb_key),
+            params={"id": f"eq.{version_id}", "project_id": f"eq.{ctx.project_id}", "select": "id,document"},
+            timeout=15,
         )
-        return {"render_url": dest}
+        r.raise_for_status()
+        rows = r.json()
+        if not rows:
+            raise PermanentError("That version of this edit no longer exists.")
+        return rows[0]
+
+    def render(self, ctx: "jobqueue.JobContext", media: list, version: dict) -> dict:
+        try:
+            compiled = doc_compile.compile_document(editdoc.load(version["document"]))
+        except editdoc.InvalidDocument as e:
+            print(f"[editdoc] version {version['id']} is invalid: {e.errors}")
+            raise PermanentError("This version of the edit is invalid and cannot be rendered.")
+        except doc_compile.Unsupported as e:
+            raise PermanentError(f"This edit uses something Flicko cannot render yet: {e}")
+        sb_url, sb_key = _supabase_creds()
+        tier = _fetch_tier(ctx.user_id)
+        out = _render_document(
+            ctx.id, media, compiled, _load_prior_render(sb_url, sb_key, version["id"]),
+            ctx.project_id, ctx.user_id, sb_url, sb_key, tier,
+        )
+        if COMPARE_LEGACY and self.plan is not None:
+            _compare_with_legacy(ctx, media, self.plan, self.tx or {}, self.project, tier)
+        return out
 
 
 def _run_job(ctx: "jobqueue.JobContext", pipeline) -> dict:

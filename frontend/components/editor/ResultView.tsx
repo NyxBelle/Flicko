@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type { EditDecision, CaptionStyle, RefinementEntry } from "@/types";
 import { VPreview } from "./VPreview";
 import { toast } from "sonner";
+import type { VersionSummary } from "@/lib/edit-document/versions";
 
 // ── Inline SVG icons (match design spec: 24×24, 1.7 stroke, round caps) ──────
 
@@ -575,6 +576,71 @@ function PerformanceTracker({ projectId, defaultPlatform }: { projectId: string;
   );
 }
 
+const SOURCE_LABEL: Record<VersionSummary["source"], string> = {
+  process: "First edit",
+  refine: "Refined",
+  adjust: "Adjusted",
+  studio: "Edited",
+};
+
+function VersionHistory({ versions, headVersionId, busy, onRestore }: {
+  versions: VersionSummary[];
+  headVersionId: string | null;
+  busy: boolean;
+  onRestore: (versionId: string) => Promise<void>;
+}) {
+  const [restoring, setRestoring] = useState<string | null>(null);
+  if (versions.length < 2) return null;
+
+  const restore = async (id: string) => {
+    setRestoring(id);
+    try {
+      await onRestore(id);
+    } finally {
+      setRestoring(null);
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 16, border: "1px solid var(--line)", borderRadius: 16, overflow: "hidden" }}>
+      <div style={{ padding: "13px 18px", background: "var(--paper-2)", borderBottom: "1px solid var(--line)", display: "flex", alignItems: "center", gap: 9 }}>
+        <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink)" }}>Versions</span>
+        <span style={{ fontSize: 12, color: "var(--faint)", fontFamily: "var(--font-mono), monospace", letterSpacing: "0.04em" }}>nothing is ever lost</span>
+      </div>
+      <ul style={{ listStyle: "none", margin: 0, padding: "6px 0" }}>
+        {[...versions].reverse().map((v) => {
+          const current = v.id === headVersionId;
+          return (
+            <li key={v.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 18px" }}>
+              <span style={{ fontSize: 12, color: "var(--faint)", fontFamily: "var(--font-mono), monospace", minWidth: 28 }}>v{v.number}</span>
+              <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: current ? "var(--ink)" : "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {SOURCE_LABEL[v.source]}{v.feedback ? `: “${v.feedback}”` : ""}
+              </span>
+              {current ? (
+                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Current</span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || restoring !== null}
+                  onClick={() => restore(v.id)}
+                  title={v.rendered ? "Switch back to this version" : "Switch back and render this version"}
+                  style={{
+                    fontSize: 12, padding: "4px 10px", borderRadius: 999, cursor: busy ? "default" : "pointer",
+                    border: "1px solid var(--line-2)", background: "transparent", color: "var(--ink)",
+                    opacity: busy || restoring !== null ? 0.5 : 1,
+                  }}
+                >
+                  {restoring === v.id ? "Restoring…" : "Restore"}
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 interface ResultViewProps {
   project: {
     id: string;
@@ -583,6 +649,9 @@ interface ResultViewProps {
     edit_decisions: EditDecision;
     refinement_history?: RefinementEntry[];
   };
+  versions?: VersionSummary[];
+  headVersionId?: string | null;
+  onRestore?: (versionId: string) => Promise<void>;
   videoSrc: string | null;
   recutting?: boolean;
   refining?: boolean;
@@ -592,7 +661,9 @@ interface ResultViewProps {
   onDownload?: () => void;
 }
 
-export function ResultView({ project, videoSrc, recutting = false, refining = false, onAdjust, onRefine }: ResultViewProps) {
+export function ResultView({
+  project, versions = [], headVersionId = null, onRestore, videoSrc, recutting = false, refining = false, onAdjust, onRefine,
+}: ResultViewProps) {
   const ed = project.edit_decisions;
 
   const [selections, setSelections] = useState<Record<string, number>>(() => deriveSelections(ed));
@@ -820,6 +891,9 @@ export function ResultView({ project, videoSrc, recutting = false, refining = fa
                 />
               </div>
             )}
+            {onRestore && (
+              <VersionHistory versions={versions} headVersionId={headVersionId} busy={recutting || refining} onRestore={onRestore} />
+            )}
             <div style={{ marginTop: 16 }}>
               {rationaleCard}
             </div>
@@ -845,6 +919,9 @@ export function ResultView({ project, videoSrc, recutting = false, refining = fa
                 refining={refining}
               />
             </div>
+          )}
+          {onRestore && (
+            <VersionHistory versions={versions} headVersionId={headVersionId} busy={recutting || refining} onRestore={onRestore} />
           )}
           <div style={{ marginTop: 16 }}>
             {rationaleCard}

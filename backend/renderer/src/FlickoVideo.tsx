@@ -14,6 +14,7 @@ export interface CaptionWord {
 }
 
 export interface Clip {
+  id?: string; // edit document clip id (P0.5)
   name: string;
   durationInFrames: number;
   zoomIn?: boolean;

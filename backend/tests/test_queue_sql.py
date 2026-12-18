@@ -38,6 +38,7 @@ do $$ begin
   if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin; end if;
 end $$;
 create schema if not exists auth;
+grant usage on schema auth to anon, authenticated, service_role;
 create table if not exists auth.users (
   id uuid primary key,
   email text,
@@ -48,11 +49,9 @@ create or replace function auth.uid() returns uuid language sql stable as $$
 $$;
 """
 
-DECISION = {
-    "segments": [{"start": 0, "end": 2, "order": 0, "reason": "hook"}],
-    "pacing": "fast", "transition_type": "cut", "audio_treatment": "keep_original",
-    "caption_style": "bold_center", "energy_level": 7, "hook_moment": 0, "rationale": "r",
-}
+def doc(marker="v"):
+    """Stands in for an edit document: the SQL stores it as given (validation is in the apps)."""
+    return {"schema_version": 1, "marker": marker}
 
 
 # ─── Fixtures and helpers ─────────────────────────────────────────────────────
@@ -89,23 +88,43 @@ def make_user(conn, tier="free"):
 
 
 def make_project(conn, uid, decided=False):
-    return conn.execute(
+    """decided=True: the project has a first version (as a finished process job leaves it)."""
+    pid = conn.execute(
         """insert into public.projects
-             (user_id, title, content_context, desired_outcome, target_platform, video_urls, edit_decisions, status)
-           values (%s, 't', 'c', 'o', 'tiktok', array['clip.mp4'], %s::jsonb, %s)
+             (user_id, title, content_context, desired_outcome, target_platform, video_urls, status)
+           values (%s, 't', 'c', 'o', 'tiktok', array['clip.mp4'], %s)
            returning id""",
-        (uid, Jsonb(DECISION) if decided else None, "done" if decided else "transcribing"),
+        (uid, "done" if decided else "transcribing"),
     ).fetchone()["id"]
+    if decided:
+        conn.execute("select public._add_version(%s::uuid, %s::uuid, %s::jsonb, 'process')",
+                     (pid, uid, Jsonb(doc("v1"))))
+    return pid
 
 
-def enqueue(conn, uid, pid, kind="process", patch=None, payload=None):
+def enqueue(conn, uid, pid, kind="process", version=None, payload=None):
     r = conn.execute(
         "select public.enqueue_job(%s::uuid, %s::uuid, %s::text, %s::jsonb, %s::jsonb) as r",
-        (uid, pid, kind, Jsonb(payload or {}), Jsonb(patch or {})),
+        (uid, pid, kind, Jsonb(payload or {}), Jsonb(version) if version is not None else None),
     ).fetchone()["r"]
-    if r.get("job_id"):
-        r["job_id"] = uuid.UUID(r["job_id"])  # jsonb carries it as a string
+    for k in ("job_id", "version_id"):
+        if r.get(k):
+            r[k] = uuid.UUID(r[k])  # jsonb carries ids as strings
     return r
+
+
+def head(conn, pid):
+    return conn.execute("select head_version_id as h from public.projects where id = %s", (pid,)).fetchone()["h"]
+
+
+def new_version(base, marker="v", source="refine", feedback=None):
+    return {"base_version_id": str(base) if base else None, "document": doc(marker),
+            "source": source, "feedback": feedback}
+
+
+def versions(conn, pid):
+    return conn.execute("select * from public.edit_versions where project_id = %s order by number",
+                        (pid,)).fetchall()
 
 
 def claim(conn, worker, lease=120):
@@ -126,10 +145,12 @@ def write(conn, job_id, worker, project=None, stage=None):
     ).fetchone()["r"]
 
 
-def finish(conn, job_id, worker, outcome, error=None, kind=None, project=None, retry_seconds=30):
+def finish(conn, job_id, worker, outcome, error=None, kind=None, render=None, retry_seconds=30):
+    if outcome == "succeeded" and render is None:
+        render = {"path": f"u/p/{job_id}.mp4"}
     return conn.execute(
         "select public.finish_job(%s::uuid, %s::text, %s::text, %s::text, %s::text, %s::jsonb, %s::int) as r",
-        (job_id, worker, outcome, error, kind, Jsonb(project or {}), retry_seconds),
+        (job_id, worker, outcome, error, kind, Jsonb(render) if render is not None else None, retry_seconds),
     ).fetchone()["r"]
 
 
@@ -216,7 +237,7 @@ def test_stale_worker_late_write_is_rejected(conn):
     before = project(conn, pid)
     assert renew(conn, jid, "A") is False
     assert write(conn, jid, "A", {"status": "deciding", "transcript": "stale"}, stage="transcribed") is False
-    res = finish(conn, jid, "A", "succeeded", project={"render_url": "stale.mp4"})
+    res = finish(conn, jid, "A", "succeeded", render={"path": "stale.mp4"})
     assert res["ok"] is False
     after = project(conn, pid)
     assert after["transcript"] == before["transcript"]
@@ -311,19 +332,25 @@ def test_refine_while_render_is_running(conn):
     assert r1["ok"]
     assert claim(conn, "A")["id"] == r1["job_id"]
 
-    # Refine while r1 renders: the new decision is saved and a render queued.
-    refined = {**DECISION, "caption_style": "none"}
-    r2 = enqueue(conn, uid, pid, "render", patch={"edit_decisions": refined, "refinement_history": [{"feedback": "x"}]})
+    # Refine while r1 renders: version 2 is saved, becomes the head, and its render is queued.
+    v1 = head(conn, pid)
+    r2 = enqueue(conn, uid, pid, "render", version=new_version(v1, "v2", feedback="shorter"))
     assert r2["ok"] and r2["job_id"] != r1["job_id"]
-    p = project(conn, pid)
-    assert p["status"] == "queued" and p["edit_decisions"]["caption_style"] == "none"
-    assert p["refinement_history"] == [{"feedback": "x"}]
+    v2 = r2["version_id"]
+    assert head(conn, pid) == v2
+    assert job(conn, r2["job_id"])["payload"]["version_id"] == str(v2)
+    vs = versions(conn, pid)
+    assert [(v["number"], v["source"], v["feedback"]) for v in vs] == [(1, "process", None), (2, "refine", "shorter")]
+    assert vs[1]["parent_id"] == v1 and vs[1]["document"] == doc("v2")
+    assert project(conn, pid)["status"] == "queued"
 
-    # Another change replaces the queued render, not the running one.
-    r3 = enqueue(conn, uid, pid, "render")
+    # Another change replaces the queued render, not the running one. Version 2
+    # stays in history, unrendered.
+    r3 = enqueue(conn, uid, pid, "render", version=new_version(v2, "v3", source="adjust"))
     assert r3["ok"]
     assert job(conn, r2["job_id"])["status"] == "cancelled"
     assert job(conn, r1["job_id"])["status"] == "running"
+    assert [v["number"] for v in versions(conn, pid)] == [1, 2, 3]
 
     # Nothing else is claimable while the project has a running job.
     assert claim(conn, "B") is None
@@ -332,12 +359,21 @@ def test_refine_while_render_is_running(conn):
     assert write(conn, r1["job_id"], "A", {"status": "rendering"}) is True
     assert project(conn, pid)["status"] == "queued"
 
-    res = finish(conn, r1["job_id"], "A", "succeeded", project={"render_url": "u/p/r1.mp4"})
+    # r1 rendered version 1, which is no longer the head: the render is recorded
+    # against version 1 but the project's video does not switch to it.
+    res = finish(conn, r1["job_id"], "A", "succeeded", render={"path": "u/p/r1.mp4", "resolved": {"music": None}})
     assert res["status"] == "succeeded" and res["charged"] is False
     p = project(conn, pid)
-    assert p["status"] == "queued" and p["render_url"] == "u/p/r1.mp4"
+    assert p["status"] == "queued" and p["render_url"] is None
+    renders = conn.execute("select * from public.edit_renders where project_id = %s", (pid,)).fetchall()
+    assert [(r["version_id"], r["path"], r["resolved"]) for r in renders] == [(v1, "u/p/r1.mp4", {"music": None})]
+    assert not conn.execute("select 1 from public.edit_renders where version_id = %s", (v2,)).fetchall()
 
-    assert claim(conn, "B")["id"] == r3["job_id"]
+    j3 = claim(conn, "B")
+    assert j3["id"] == r3["job_id"] and j3["payload"]["version_id"] == str(r3["version_id"])
+    finish(conn, j3["id"], "B", "succeeded", render={"path": "u/p/r3.mp4"})
+    p = project(conn, pid)
+    assert p["status"] == "done" and p["render_url"] == "u/p/r3.mp4"
 
 
 def test_second_process_request_returns_the_active_job(conn):
@@ -353,9 +389,9 @@ def test_render_refused_while_first_edit_is_queued(conn):
     uid = make_user(conn, "pro")
     pid = make_project(conn, uid, decided=True)
     enqueue(conn, uid, pid, "process")
-    r = enqueue(conn, uid, pid, "render", patch={"edit_decisions": {**DECISION, "pacing": "slow"}})
+    r = enqueue(conn, uid, pid, "render", version=new_version(head(conn, pid), "slow"))
     assert r["ok"] is False and r["code"] == "busy"
-    assert project(conn, pid)["edit_decisions"]["pacing"] == "fast"  # patch not applied
+    assert len(versions(conn, pid)) == 1  # the refused version was not saved
 
 
 def test_plan_jobs_cannot_be_enqueued_yet(conn):
@@ -377,7 +413,7 @@ def test_edit_is_charged_exactly_once(conn):
 
     make_due(conn, jid)
     claim(conn, "B")
-    res = finish(conn, jid, "B", "succeeded", project={"render_url": "x.mp4"})
+    res = finish(conn, jid, "B", "succeeded", render={"path": "x.mp4"})
     assert res["charged"] is True
     assert job(conn, jid)["charged_at"] is not None
     assert edits_used(conn, uid) == 1
@@ -388,9 +424,10 @@ def test_edit_is_charged_exactly_once(conn):
     assert edits_used(conn, uid) == 1
 
     # Re-renders are never charged.
-    rid = enqueue(conn, uid, pid, "render", patch={"edit_decisions": DECISION})["job_id"]
+    conn.execute("select public._add_version(%s::uuid, %s::uuid, %s::jsonb, 'process')", (pid, uid, Jsonb(doc())))
+    rid = enqueue(conn, uid, pid, "render")["job_id"]
     claim(conn, "B")
-    assert finish(conn, rid, "B", "succeeded", project={"render_url": "y.mp4"})["charged"] is False
+    assert finish(conn, rid, "B", "succeeded")["charged"] is False
     assert edits_used(conn, uid) == 1
 
 
@@ -466,3 +503,178 @@ def test_deleting_a_project_orphans_its_media_for_the_sweep(conn):
     conn.execute("delete from public.projects where id = %s", (pid,))
     row = conn.execute("select project_id from public.media_assets").fetchone()
     assert row["project_id"] is None
+
+
+# ─── P0.5: edit versions ──────────────────────────────────────────────────────
+
+def test_versions_number_in_order_and_chain_to_their_parent(conn):
+    uid = make_user(conn, "pro")
+    pid = make_project(conn, uid, decided=True)
+    for n in (2, 3):
+        base = head(conn, pid)
+        r = enqueue(conn, uid, pid, "render", version=new_version(base, f"v{n}"))
+        assert r["ok"], r
+        conn.execute("update public.jobs set status = 'cancelled' where id = %s", (r["job_id"],))
+    vs = versions(conn, pid)
+    assert [v["number"] for v in vs] == [1, 2, 3]
+    assert [v["parent_id"] for v in vs] == [None, vs[0]["id"], vs[1]["id"]]
+    assert head(conn, pid) == vs[2]["id"]
+
+
+def test_concurrent_refines_on_the_same_head_save_exactly_one_version(conn):
+    uid = make_user(conn, "pro")
+    pid = make_project(conn, uid, decided=True)
+    base = head(conn, pid)
+    results, errors, lock = [], [], threading.Lock()
+
+    def refine(n):
+        try:
+            with connect() as c:
+                r = enqueue(c, uid, pid, "render", version=new_version(base, f"r{n}"))
+                with lock:
+                    results.append(r)
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=refine, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+
+    assert not errors
+    assert sorted(r["code"] for r in results) == ["queued"] + ["stale"] * 7
+    assert [v["number"] for v in versions(conn, pid)] == [1, 2]
+
+
+def test_stale_base_version_is_refused_and_saves_nothing(conn):
+    uid = make_user(conn, "pro")
+    pid = make_project(conn, uid, decided=True)
+    r = enqueue(conn, uid, pid, "render", version=new_version(uuid.uuid4(), "late"))
+    assert r["ok"] is False and r["code"] == "stale"
+    assert len(versions(conn, pid)) == 1
+    assert conn.execute("select count(*) as n from public.jobs").fetchone()["n"] == 0
+
+
+def test_render_needs_a_version(conn):
+    uid = make_user(conn)
+    pid = make_project(conn, uid)
+    assert enqueue(conn, uid, pid, "render")["code"] == "not_ready"
+    assert enqueue(conn, uid, pid, "render", version=new_version(None))["code"] == "not_ready"
+    other = make_project(conn, uid, decided=True)
+    r = enqueue(conn, uid, pid, "render", payload={"version_id": str(head(conn, other))})
+    assert r["code"] == "not_found"  # another project's version
+
+
+def test_process_job_saves_its_first_version_once_and_fenced(conn):
+    uid = make_user(conn)
+    pid = make_project(conn, uid)
+    jid = enqueue(conn, uid, pid)["job_id"]
+    claim(conn, "A")
+
+    def create(worker, marker):
+        return conn.execute("select public.create_version(%s::uuid, %s::text, %s::jsonb) as v",
+                            (jid, worker, Jsonb(doc(marker)))).fetchone()["v"]
+
+    assert create("B", "intruder") is None
+    v = create("A", "first")
+    assert v is not None and create("A", "again") == v  # a retry does not add a version
+    j = job(conn, jid)
+    assert j["stage"] == "decided"
+    assert j["checkpoint"]["version_id"] == str(v) and j["payload"]["version_id"] == str(v)
+    vs = versions(conn, pid)
+    assert [(x["number"], x["source"], x["job_id"], x["document"]) for x in vs] == [(1, "process", jid, doc("first"))]
+    assert head(conn, pid) == v and project(conn, pid)["status"] == "editing"
+
+    finish(conn, jid, "A", "succeeded", render={"path": "u/p/first.mp4", "resolved": {"faces": {"c1": 0.4}}})
+    r = conn.execute("select * from public.edit_renders").fetchone()
+    assert r["version_id"] == v and r["resolved"] == {"faces": {"c1": 0.4}}
+    assert project(conn, pid)["render_url"] == "u/p/first.mp4"
+
+
+def test_versions_cannot_be_changed_or_deleted_but_go_with_their_project(conn):
+    uid = make_user(conn)
+    pid = make_project(conn, uid, decided=True)
+    v = head(conn, pid)
+    with pytest.raises(psycopg.errors.RaiseException, match="immutable"):
+        conn.execute("update public.edit_versions set feedback = 'x' where id = %s", (v,))
+    with pytest.raises(psycopg.errors.RaiseException, match="only with their project"):
+        conn.execute("delete from public.edit_versions where id = %s", (v,))
+
+    conn.execute("delete from public.projects where id = %s", (pid,))
+    assert conn.execute("select count(*) as n from public.edit_versions").fetchone()["n"] == 0
+
+    # Deleting the account removes projects, and with them their versions.
+    pid2 = make_project(conn, uid, decided=True)
+    assert pid2
+    conn.execute("delete from auth.users where id = %s", (uid,))
+    assert conn.execute("select count(*) as n from public.edit_versions").fetchone()["n"] == 0
+
+
+def test_owners_read_their_versions_and_nobody_writes_them(conn):
+    u1, u2 = make_user(conn), make_user(conn)
+    p1 = make_project(conn, u1, decided=True)
+    with connect() as c:
+        c.execute("set role authenticated")
+        c.execute("select set_config('request.jwt.claim.sub', %s, false)", (str(u1),))
+        assert len(c.execute("select id from public.edit_versions").fetchall()) == 1
+        c.execute("select set_config('request.jwt.claim.sub', %s, false)", (str(u2),))
+        assert c.execute("select id from public.edit_versions").fetchall() == []
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("insert into public.edit_versions (project_id, user_id, number, source, schema_version, document)"
+                      " values (%s, %s, 9, 'refine', 1, '{\"schema_version\": 1}')", (p1, u2))
+    with connect() as c:
+        c.execute("set role authenticated")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("select public.restore_version(%s::uuid, %s::uuid, %s::uuid)", (u1, p1, head(conn, p1)))
+
+
+def _restore(conn, uid, pid, vid):
+    r = conn.execute("select public.restore_version(%s::uuid, %s::uuid, %s::uuid) as r", (uid, pid, vid)).fetchone()["r"]
+    if r.get("job_id"):
+        r["job_id"] = uuid.UUID(r["job_id"])
+    return r
+
+
+def test_restore_moves_the_head_and_reuses_a_stored_render(conn):
+    uid = make_user(conn, "pro")
+    pid = make_project(conn, uid, decided=True)
+    v1 = head(conn, pid)
+    j1 = enqueue(conn, uid, pid, "render")["job_id"]
+    claim(conn, "A")
+    finish(conn, j1, "A", "succeeded", render={"path": "u/p/v1.mp4"})
+
+    r2 = enqueue(conn, uid, pid, "render", version=new_version(v1, "v2"))
+    claim(conn, "A")
+    assert _restore(conn, uid, pid, v1)["code"] == "busy"  # a render is running
+    finish(conn, r2["job_id"], "A", "succeeded", render={"path": "u/p/v2.mp4"})
+    assert project(conn, pid)["render_url"] == "u/p/v2.mp4"
+
+    # Undo: back to version 1, whose render exists: shown at once, no job.
+    r = _restore(conn, uid, pid, v1)
+    assert r["ok"] and r["rendered"] is True
+    p = project(conn, pid)
+    assert p["head_version_id"] == v1 and p["render_url"] == "u/p/v1.mp4" and p["status"] == "done"
+    assert conn.execute("select count(*) as n from public.jobs where status = 'queued'").fetchone()["n"] == 0
+    assert [v["number"] for v in versions(conn, pid)] == [1, 2]  # nothing deleted
+
+    # Redo to version 2 works the same way.
+    assert _restore(conn, uid, pid, r2["version_id"])["rendered"] is True
+    assert project(conn, pid)["render_url"] == "u/p/v2.mp4"
+
+
+def test_restoring_an_unrendered_version_queues_its_render(conn):
+    uid = make_user(conn, "pro")
+    pid = make_project(conn, uid, decided=True)
+    v1 = head(conn, pid)
+    r2 = enqueue(conn, uid, pid, "render", version=new_version(v1, "v2"))
+    conn.execute("update public.jobs set status = 'cancelled' where id = %s", (r2["job_id"],))
+
+    r = _restore(conn, uid, pid, v1)
+    assert r["ok"] and r["rendered"] is False
+    j = job(conn, r["job_id"])
+    assert j["kind"] == "render" and j["payload"]["version_id"] == str(v1)
+    assert head(conn, pid) == v1 and project(conn, pid)["status"] == "queued"
+
+    other = make_user(conn)
+    assert _restore(conn, other, pid, v1)["code"] == "not_found"

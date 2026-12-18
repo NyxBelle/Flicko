@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase/client";
 import { EditingView } from "@/components/editor/EditingView";
 import { ResultView, type AdjustPayload } from "@/components/editor/ResultView";
 import type { EditDecision, Project } from "@/types";
+import { decisionView, listVersions, loadHead, refinementHistory, type VersionSummary } from "@/lib/edit-document/versions";
 import { toast } from "sonner";
 
 interface ProjectPageProps {
@@ -151,6 +152,9 @@ export default function ProjectPage({ params }: ProjectPageProps) {
   const [refining, setRefining]   = useState(false);
   const [hasBeenDone, setHasBeenDone] = useState(false);
   const [queueAhead, setQueueAhead] = useState<number | null>(null);
+  // The current edit version and the history (public.edit_versions; owners can read them).
+  const [edit, setEdit] = useState<{ headId: string; decision: EditDecision; versions: VersionSummary[] } | null>(null);
+  const loadedHeadRef = useRef<string | null>(null);
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -177,6 +181,17 @@ export default function ProjectPage({ params }: ProjectPageProps) {
 
     if (!data) return;
     setProject(data as Project);
+
+    const headId = (data as Project).head_version_id;
+    if (headId && (headId !== loadedHeadRef.current || data.status === "done")) {
+      try {
+        const [head, versions] = await Promise.all([loadHead(supabase, headId), listVersions(supabase, id)]);
+        loadedHeadRef.current = headId;
+        setEdit({ headId, decision: decisionView(head.document), versions });
+      } catch (err) {
+        console.error("[project] could not load the current edit", err);
+      }
+    }
 
     // "N ahead of you" while the job waits for a worker.
     if (data.status === "queued") {
@@ -272,7 +287,7 @@ export default function ProjectPage({ params }: ProjectPageProps) {
       const res = await fetch("/api/projects/adjust", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ projectId, changes }),
+        body: JSON.stringify({ projectId, changes, baseVersionId: edit?.headId }),
       });
       if (!res.ok) throw new Error(await errorFrom(res, "Could not apply change. Please try again."));
 
@@ -332,15 +347,19 @@ export default function ProjectPage({ params }: ProjectPageProps) {
       )}
 
       {/* ── Done (or re-rendering an adjustment): show result ── */}
-      {(isDone || isRerendering) && project.edit_decisions && (
+      {(isDone || isRerendering) && edit && (
         <ResultView
+          key={edit.headId}
           project={{
             id: project.id,
             desired_outcome: project.desired_outcome ?? "",
             target_platform: project.target_platform,
-            edit_decisions: project.edit_decisions as EditDecision,
-            refinement_history: project.refinement_history,
+            edit_decisions: edit.decision,
+            refinement_history: refinementHistory(edit.versions),
           }}
+          versions={edit.versions}
+          headVersionId={edit.headId}
+          onRestore={handleRestore}
           videoSrc={signedUrl}
           recutting={isRerendering}
           refining={refining}

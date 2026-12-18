@@ -1,0 +1,110 @@
+{
+  "description": "Planner adapter cases (temporary until P0.6). backend/editdoc.py from_plan and frontend/lib/edit-document/plan.ts fromPlan must both turn `plan` into exactly `expected`, and the result must validate.",
+  "cases": [
+    {
+      "name": "segments across two clips: reorder, slow motion, a segment cut at a clip boundary, an empty one dropped",
+      "platform": "tiktok",
+      "assets": [
+        { "id": "11111111-1111-4111-8111-111111111111", "duration_frames": 300, "source_fps": 29.97, "has_audio": true },
+        { "id": "22222222-2222-4222-8222-222222222222", "duration_frames": 150, "source_fps": 60, "has_audio": true }
+      ],
+      "asset_words": [
+        [ { "text": "Hello", "frame": 30, "end_frame": 40 }, { "text": "there", "frame": 45, "end_frame": 55 } ],
+        [ { "text": "wow", "frame": 10, "end_frame": 20 } ]
+      ],
+      "plan": {
+        "segments": [
+          { "start": 11.0, "end": 13.0, "order": 2, "reason": "reaction", "speed": 0.5, "zoom_in": true },
+          { "start": 1.0, "end": 4.0, "order": 1, "reason": "hook", "speed": 1.0 },
+          { "start": 9.9, "end": 12.0, "order": 3, "reason": "" },
+          { "start": 20.0, "end": 21.0, "order": 4, "reason": "past the end" }
+        ],
+        "pacing": "fast",
+        "transition_type": "fade",
+        "audio_treatment": "trending_sound",
+        "mute_original": true,
+        "caption_style": "viral_highlight",
+        "caption_color": "#ff6b35",
+        "energy_level": 4,
+        "hook_moment": 1.0,
+        "hook_text": "Wait for it",
+        "energy_arc": "",
+        "rationale": "R",
+        "editorial_note": "E",
+        "suggested_title": "T"
+      },
+      "expected": {
+        "schema_version": 1,
+        "fps": 30,
+        "canvas": { "width": 1080, "height": 1920, "platform": "tiktok" },
+        "assets": [
+          { "id": "11111111-1111-4111-8111-111111111111", "duration_frames": 300, "source_fps": 29.97, "has_audio": true },
+          { "id": "22222222-2222-4222-8222-222222222222", "duration_frames": 150, "source_fps": 60, "has_audio": true }
+        ],
+        "tracks": [
+          {
+            "id": "main", "type": "video", "layout": "sequence",
+            "clips": [
+              { "id": "c1", "asset_id": "11111111-1111-4111-8111-111111111111", "in": 30, "out": 120, "speed": 1, "zoom": "none",
+                "crop": { "mode": "face" }, "meta": { "reason": "hook" } },
+              { "id": "c2", "asset_id": "22222222-2222-4222-8222-222222222222", "in": 30, "out": 90, "speed": 0.5, "zoom": "ken_burns",
+                "crop": { "mode": "face" }, "transition_in": { "type": "fade", "frames": 9 }, "meta": { "reason": "reaction" } },
+              { "id": "c3", "asset_id": "11111111-1111-4111-8111-111111111111", "in": 297, "out": 300, "speed": 1, "zoom": "none",
+                "crop": { "mode": "face" }, "transition_in": { "type": "fade", "frames": 9 } }
+            ]
+          },
+          { "id": "text", "type": "text", "layout": "free",
+            "items": [ { "id": "hook", "kind": "hook", "text": "Wait for it", "duration": 75, "start": 0 } ] }
+        ],
+        "captions": {
+          "style": "viral_highlight",
+          "color": "#FF6B35",
+          "words": [
+            { "id": "a0w0", "text": "Hello", "asset_id": "11111111-1111-4111-8111-111111111111", "frame": 30, "end_frame": 40 },
+            { "id": "a0w1", "text": "there", "asset_id": "11111111-1111-4111-8111-111111111111", "frame": 45, "end_frame": 55 },
+            { "id": "a1w0", "text": "wow", "asset_id": "22222222-2222-4222-8222-222222222222", "frame": 10, "end_frame": 20 }
+          ],
+          "hidden": []
+        },
+        "audio": {
+          "original": { "mute": true, "denoise": true },
+          "music": { "energy_level": 4, "track": null }
+        },
+        "notes": { "pacing": "fast", "energy_level": 4, "rationale": "R", "editorial_note": "E", "suggested_title": "T" }
+      }
+    },
+    {
+      "name": "one landscape clip, no music, no hook, unknown values fall back",
+      "platform": "youtube",
+      "assets": [
+        { "id": "33333333-3333-4333-8333-333333333333", "duration_frames": 900, "source_fps": 30, "has_audio": false }
+      ],
+      "asset_words": [ [] ],
+      "plan": {
+        "segments": [ { "start": 0.0, "end": 5.02, "order": 1, "reason": "all of it" } ],
+        "pacing": "glacial",
+        "transition_type": "spin",
+        "audio_treatment": "keep_original",
+        "mute_original": true,
+        "caption_style": "comic_sans",
+        "caption_color": "#fff",
+        "energy_level": 9,
+        "rationale": "Keep it simple."
+      },
+      "expected": {
+        "schema_version": 1,
+        "fps": 30,
+        "canvas": { "width": 1920, "height": 1080, "platform": "youtube" },
+        "assets": [ { "id": "33333333-3333-4333-8333-333333333333", "duration_frames": 900, "source_fps": 30, "has_audio": false } ],
+        "tracks": [
+          { "id": "main", "type": "video", "layout": "sequence",
+            "clips": [ { "id": "c1", "asset_id": "33333333-3333-4333-8333-333333333333", "in": 0, "out": 151, "speed": 1, "zoom": "none",
+              "crop": { "mode": "fit" }, "meta": { "reason": "all of it" } } ] }
+        ],
+        "captions": { "style": "bold_center", "color": "#FFFFFF", "words": [], "hidden": [] },
+        "audio": { "original": { "mute": false, "denoise": true }, "music": null },
+        "notes": { "pacing": "medium", "energy_level": 5, "rationale": "Keep it simple." }
+      }
+    }
+  ]
+}

@@ -69,6 +69,7 @@ class MediaInfo:
     codec: str = ""
     pix_fmt: str = ""
     color_transfer: str = ""
+    source_fps: float = 0.0  # frame rate of the upload; set on the mezzanine by normalise()
 
     @property
     def is_hdr(self) -> bool:
@@ -250,7 +251,7 @@ def probe(path: str) -> MediaInfo:
 
 
 def normalise(src: str, dst: str, label: str = "This clip") -> MediaInfo:
-    """Convert `src` to a mezzanine at `dst` and return the mezzanine's MediaInfo."""
+    """Convert `src` to a mezzanine at `dst` and return the mezzanine's MediaInfo (source_fps = the upload's rate)."""
     info = probe(src)
     if not info.has_video:
         raise IngestError(f"{label} has no video track.")
@@ -275,6 +276,7 @@ def normalise(src: str, dst: str, label: str = "This clip") -> MediaInfo:
         f"{' HDR' if info.is_hdr else ''}{'' if info.has_audio else ' no-audio'}"
         f" -> {out.width}x{out.height} {out.duration:.2f}s"
     )
+    out.source_fps = info.fps
     return out
 
 

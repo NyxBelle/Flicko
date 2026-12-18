@@ -9,7 +9,8 @@ transaction; nothing here relies on a transaction spanning two REST calls.
   claim_job    take the oldest claimable job (reaps expired leases first)
   renew_lease  heartbeat; False means another worker owns the job now
   job_write    fenced project update + stage checkpoint
-  finish_job   outcome + project state + quota charge, in one transaction
+  create_version  the process job's first edit version (fenced)
+  finish_job   outcome + render record + project state + quota charge, in one transaction
 
 The pipeline itself (download, Whisper, Claude, render) is passed in as `ops`,
 so the stage and retry logic here is tested with fakes (tests/test_jobqueue.py).
@@ -118,15 +119,38 @@ class JobContext:
         if checkpoint:
             self.checkpoint.update(checkpoint)
 
+    def create_version(self, document: Dict[str, Any]) -> str:
+        """
+        Save the first version of the edit (process jobs). Fenced like write(); the
+        same RPC records stage 'decided' and the version id, so a retry renders it.
+        """
+        self.guard.check()
+        version_id = self.rpc.call("create_version", {
+            "p_job_id": self.id,
+            "p_worker_id": self.worker_id,
+            "p_document": document,
+        })
+        if not version_id:
+            self.guard.abort()
+            raise LeaseLost()
+        self.stage = "decided"
+        self.checkpoint["version_id"] = version_id
+        return version_id
+
+    @property
+    def version_id(self) -> Optional[str]:
+        """The version this job renders: named in the payload, or saved by this job."""
+        return self.payload.get("version_id") or self.checkpoint.get("version_id")
+
 
 # ─── Stage logic ──────────────────────────────────────────────────────────────
 #
 # `ops` provides:
-#   ingest(ctx) -> media              local mezzanines + proxies (reuses stored ones)
-#   transcribe(ctx, media) -> dict    {"text", "words", "duration", "clip_boundaries"}
-#   decide(ctx, tx) -> dict           the edit decision (Claude)
-#   load_decision(ctx) -> dict        the project's current edit_decisions
-#   render(ctx, media, decision) -> dict   project fields for finish_job, e.g. {"render_url": ...}
+#   ingest(ctx) -> media                   local mezzanines + proxies (reuses stored ones)
+#   transcribe(ctx, media) -> dict         {"text", "words", "duration", "clip_boundaries"}
+#   decide(ctx, media, tx) -> dict         the first edit document (Claude + planner adapter)
+#   load_version(ctx) -> dict              {"id", "document"}: ctx.version_id, else the head
+#   render(ctx, media, version) -> dict    {"path", "resolved"} for finish_job's p_render
 
 def run_process(ctx: JobContext, ops: Any) -> Dict[str, Any]:
     """First edit: ingest -> transcribe -> decide -> render, resuming after the last finished stage."""
@@ -143,23 +167,23 @@ def run_process(ctx: JobContext, ops: Any) -> Dict[str, Any]:
         ctx.write({"transcript": tx["text"]}, stage="transcribed", checkpoint={"transcript": tx})
 
     if ctx.reached("decided"):
-        decision = ops.load_decision(ctx)
+        version = ops.load_version(ctx)
     else:
         ctx.write({"status": "analyzing"})
         ctx.write({"status": "deciding"})
-        decision = ops.decide(ctx, tx)
-        ctx.write({"edit_decisions": decision, "status": "editing"}, stage="decided")
+        document = ops.decide(ctx, media, tx)
+        version = {"id": ctx.create_version(document), "document": document}
 
     ctx.write({"status": "rendering"})
-    return ops.render(ctx, media, decision)
+    return ops.render(ctx, media, version)
 
 
 def run_render(ctx: JobContext, ops: Any) -> Dict[str, Any]:
-    """Re-render (refine / adjust) with the project's current decision."""
+    """Re-render (refine / adjust / restore): exactly the version the job names."""
     ctx.write({"status": "rendering"})
-    decision = ops.load_decision(ctx)
+    version = ops.load_version(ctx)
     media = ops.ingest(ctx)
-    return ops.render(ctx, media, decision)
+    return ops.render(ctx, media, version)
 
 
 # ─── Runner ───────────────────────────────────────────────────────────────────
@@ -255,8 +279,8 @@ class Runner:
                 handler = self.handlers.get(ctx.kind)
                 if handler is None:
                     raise PermanentError(f"Jobs of kind '{ctx.kind}' are not supported yet.")
-                project = handler(ctx) or {}
-            self._finish(ctx, "succeeded", project=project)
+                render = handler(ctx) or {}
+            self._finish(ctx, "succeeded", render=render)
         except LeaseLost:
             print(f"[queue] {ctx.id} lease lost; stopped without writing")
         except Exception as exc:
@@ -297,7 +321,7 @@ class Runner:
                 ctx.guard.abort()
                 return
 
-    def _finish(self, ctx: JobContext, outcome: str, *, project: Optional[dict] = None,
+    def _finish(self, ctx: JobContext, outcome: str, *, render: Optional[dict] = None,
                 error: Optional[str] = None, error_kind: Optional[str] = None,
                 retry_seconds: int = 30) -> None:
         args = {
@@ -306,7 +330,7 @@ class Runner:
             "p_outcome": outcome,
             "p_error": error,
             "p_error_kind": error_kind,
-            "p_project": project or {},
+            "p_render": render,
             "p_retry_seconds": retry_seconds,
         }
         for attempt in range(3):
