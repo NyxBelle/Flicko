@@ -15,7 +15,8 @@ Whisper and Claude see match the timeline the renderer cuts from.
 
 Analysis work runs on cheap proxies instead of the mezzanine:
   * audio proxy: 16 kHz mono WAV for Whisper
-  * video proxy: 360 px tall, same 30 fps timeline, for face detection
+  * video proxy: 540 px tall, same 30 fps timeline, for face detection; stored
+    with the mezzanine in Supabase Storage (see flicko_worker._ingest_sources)
 
 The pure functions (parse_probe, target_size, build_normalise_cmd ...) have no
 side effects and are unit-tested in backend/tests/test_ingest.py.
@@ -26,13 +27,15 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+
+import procs
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
 TARGET_FPS = 30
 MAX_LONG_SIDE = 1920
 AUDIO_RATE = 48000
-PROXY_HEIGHT = 360
+PROXY_HEIGHT = 540
 WHISPER_RATE = 16000
 
 # Generous ceilings so a corrupt file cannot hang a worker thread forever.
@@ -223,7 +226,7 @@ def build_concat_list(paths: Sequence[str]) -> str:
 
 def _run(cmd: List[str], timeout: int = ENCODE_TIMEOUT_S) -> None:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = procs.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{cmd[0]} timed out after {timeout}s")
     if r.returncode != 0:
@@ -232,7 +235,7 @@ def _run(cmd: List[str], timeout: int = ENCODE_TIMEOUT_S) -> None:
 
 def probe(path: str) -> MediaInfo:
     try:
-        r = subprocess.run(
+        r = procs.run(
             ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path],
             capture_output=True, text=True, timeout=PROBE_TIMEOUT_S,
         )

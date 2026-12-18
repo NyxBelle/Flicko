@@ -217,7 +217,7 @@ def test_normalise_mixed_clips_then_concat_copy(tmp_path):
     proxy = str(tmp_path / "proxy.mp4")
     ingest.make_video_proxy(mezz[0], proxy)
     p = ingest.probe(proxy)
-    assert p.height == 360 and not p.has_audio
+    assert p.height == ingest.PROXY_HEIGHT and not p.has_audio
     assert abs(p.duration - specs[0][3]) < 0.1
 
 

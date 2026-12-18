@@ -4,22 +4,29 @@ Flicko Video Processing Worker v3
 Transcription:  faster-whisper (local, open source, no API key)
 Rendering:      Remotion (React-based, open source, no per-render cost)
 Fallback:       FFmpeg concat (if Remotion unavailable)
+Jobs:           claimed from the Supabase public.jobs table (jobqueue.py, roadmap P0.4);
+                Next.js enqueues them with the enqueue_job RPC. No job arrives over HTTP.
 
 Run:
   pip install fastapi "uvicorn[standard]" requests pydantic faster-whisper
   uvicorn flicko_worker:app --host 0.0.0.0 --port 8001 --reload
 """
 
-import os, uuid, json, tempfile, shutil, subprocess, threading, traceback, time, platform, hmac, hashlib
+import os, uuid, json, tempfile, shutil, subprocess, threading, traceback, time, platform, hmac, hashlib, socket
 from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import ingest
+import jobqueue
+import procs
+from jobqueue import PermanentError
 
 # Sentry — initialise only when DSN is provided.
 # Add SENTRY_DSN to Railway worker env vars to activate.
@@ -41,12 +48,21 @@ if _SENTRY_DSN:
         print("[sentry] sentry-sdk not installed — add sentry-sdk[fastapi] to requirements.worker.txt")
 
 
+_runner: Optional["jobqueue.Runner"] = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Kick off zombie recovery in a daemon thread so it doesn't block startup
-    t = threading.Thread(target=_recover_stuck_projects, daemon=True)
-    t.start()
+    global _runner
+    # Housekeeping (orphaned projects, media retention) in a daemon thread.
+    threading.Thread(target=_maintenance, daemon=True).start()
+    _runner = _build_runner()
+    if _runner is not None:
+        _runner.start()
     yield
+    if _runner is not None:
+        # Stop claiming. A job still running is resumed by another worker once its lease expires.
+        _runner.stop(timeout=5)
 
 
 app = FastAPI(title="Flicko Worker", version="3.0.0", lifespan=lifespan)
@@ -111,18 +127,26 @@ def _sb_headers(key: str) -> dict:
     return {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
 
-def _fetch_project(project_id: str, user_id: str) -> Optional[dict]:
-    """Return the project row if it exists and belongs to user_id, else None."""
+_PROJECT_FIELDS = (
+    "id,user_id,content_context,desired_outcome,target_platform,audio_preference,"
+    "style_preset,video_urls,edit_decisions"
+)
+
+
+def _load_project(project_id: str) -> dict:
+    """The project row a job works on. A deleted project fails the job permanently."""
     sb_url, sb_key = _supabase_creds()
     r = requests.get(
         f"{sb_url}/rest/v1/projects",
         headers=_sb_headers(sb_key),
-        params={"id": f"eq.{project_id}", "user_id": f"eq.{user_id}", "select": "id,edit_decisions"},
+        params={"id": f"eq.{project_id}", "select": _PROJECT_FIELDS},
         timeout=15,
     )
     r.raise_for_status()
     rows = r.json()
-    return rows[0] if rows else None
+    if not rows:
+        raise PermanentError("This project no longer exists.")
+    return rows[0]
 
 
 def _fetch_tier(user_id: str) -> str:
@@ -144,22 +168,6 @@ def _fetch_tier(user_id: str) -> str:
         return "free"
 
 
-def _record_completed_edit(user_id: str) -> None:
-    """Count one edit against the user's quota. Called only after a successful first render."""
-    # Never raise: the render is already marked done, and a counting failure must not flip it to failed.
-    try:
-        sb_url, sb_key = _supabase_creds()
-        r = requests.post(
-            f"{sb_url}/rest/v1/rpc/record_completed_edit",
-            headers=_sb_headers(sb_key),
-            json={"p_user_id": user_id},
-            timeout=15,
-        )
-        if not r.ok:
-            print(f"[usage] record_completed_edit failed {r.status_code}: {r.text[:200]}")
-    except Exception as e:
-        print(f"[usage] record_completed_edit error: {e}")
-
 _IS_WINDOWS = platform.system() == "Windows"
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "base")
 RENDERER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "renderer")
@@ -167,70 +175,85 @@ RENDERER_PUBLIC = os.path.join(RENDERER_DIR, "public")
 # Set USE_REMOTION=true in production (Railway). Locally FFmpeg is used — Remotion needs more CPU.
 USE_REMOTION = os.getenv("USE_REMOTION", "false").lower() == "true"
 
-_jobs: dict = {}
 _whisper_model = None
 
-STUCK_STATUSES = ("transcribing", "analyzing", "deciding", "editing", "rendering")
-STUCK_TIMEOUT_MINUTES = 60
+# ─── Queue consumer and housekeeping ─────────────────────────────────────────
+
+WORKER_CONCURRENCY = int(os.getenv("WORKER_CONCURRENCY", "1"))
+MAINTENANCE_INTERVAL_S = 1800
+ORPHAN_PROJECT_MINUTES = 60
+MEDIA_BUCKET = "media"
 
 
-def _recover_stuck_projects() -> None:
-    """
-    On startup, find any projects that were left in a non-terminal status
-    (e.g. because the worker restarted mid-render) and mark them failed
-    so users see a retry option instead of an infinite spinner.
-    Runs once in a background thread at startup, then every 30 minutes.
-    """
-    # Worker may receive Supabase creds via env vars under either name
-    sb_url = os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL", "")
-    sb_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
-    if not sb_url or not sb_key:
-        print("[recovery] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — skipping recovery")
-        return
+def _worker_id() -> str:
+    return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
-    import datetime
-    cutoff = (
-        datetime.datetime.utcnow() - datetime.timedelta(minutes=STUCK_TIMEOUT_MINUTES)
-    ).isoformat() + "Z"
 
+def _build_runner() -> Optional["jobqueue.Runner"]:
     try:
-        url = f"{sb_url}/rest/v1/projects"
-        params = (
-            "status=in.(transcribing,analyzing,deciding,editing,rendering)"
-            f"&updated_at=lt.{cutoff}"
-        )
-        r = requests.patch(
-            f"{url}?{params}",
-            headers={
-                "apikey": sb_key,
-                "Authorization": f"Bearer {sb_key}",
-                "Content-Type": "application/json",
-                "Prefer": "return=minimal",
-            },
-            json={
-                "status": "failed",
-                "error_message": "Render timed out — the worker restarted. Please retry.",
-            },
-            timeout=10,
-        )
-        if r.status_code in (200, 204):
-            print(f"[recovery] Cleared stuck projects older than {STUCK_TIMEOUT_MINUTES}m")
-        else:
-            print(f"[recovery] Patch returned {r.status_code}: {r.text[:200]}")
-    except Exception as e:
-        print(f"[recovery] Failed: {e}")
+        sb_url, sb_key = _supabase_creds()
+    except RuntimeError as e:
+        print(f"[queue] not started: {e}")
+        return None
+    return jobqueue.Runner(
+        jobqueue.SupabaseRpc(sb_url, sb_key),
+        {"process": _handle_process, "render": _handle_render},
+        _worker_id(),
+        concurrency=WORKER_CONCURRENCY,
+        permanent=(PermanentError, ingest.IngestError, ValidationError),
+        describe=_user_error_message,
+    )
 
-    # Reschedule every 30 minutes
-    t = threading.Timer(1800, _recover_stuck_projects)
+
+def _maintenance() -> None:
+    """
+    Every 30 minutes:
+      * fail projects left mid-pipeline with no active job (rows from before the
+        queue, or a refine request that died in Next.js)
+      * delete stored mezzanines/proxies whose project was deleted (retention)
+    Expired job leases are handled by claim_job itself.
+    """
+    try:
+        sb_url, sb_key = _supabase_creds()
+        rpc = jobqueue.SupabaseRpc(sb_url, sb_key)
+        n = rpc.call("fail_orphaned_projects", {"p_minutes": ORPHAN_PROJECT_MINUTES})
+        if n:
+            print(f"[maintenance] marked {n} orphaned project(s) failed")
+        _sweep_orphaned_media(sb_url, sb_key)
+    except Exception as e:
+        print(f"[maintenance] failed: {e}")
+
+    t = threading.Timer(MAINTENANCE_INTERVAL_S, _maintenance)
     t.daemon = True
     t.start()
 
 
+def _sweep_orphaned_media(sb_url: str, sb_key: str) -> None:
+    r = requests.get(
+        f"{sb_url}/rest/v1/media_assets",
+        headers=_sb_headers(sb_key),
+        params={"project_id": "is.null", "select": "id,mezzanine_path,proxy_path", "limit": "100"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    if not rows:
+        return
+    paths = [p for row in rows for p in (row["mezzanine_path"], row["proxy_path"])]
+    _storage_remove(sb_url, sb_key, MEDIA_BUCKET, paths)
+    ids = ",".join(row["id"] for row in rows)
+    d = requests.delete(
+        f"{sb_url}/rest/v1/media_assets",
+        headers=_sb_headers(sb_key),
+        params={"id": f"in.({ids})"},
+        timeout=15,
+    )
+    d.raise_for_status()
+    print(f"[maintenance] deleted {len(rows)} orphaned media asset(s)")
+
+
+
 # ─── Pydantic models ──────────────────────────────────────────────────────────
-
-class TranscribeRequest(BaseModel):
-    video_urls: List[str]
-
 
 class Segment(BaseModel):
     start: float
@@ -258,19 +281,54 @@ class EditDecision(BaseModel):
     caption_color: Optional[str] = None
 
 
-class RenderRequest(BaseModel):
-    video_urls: List[str]
-    edit_decision: EditDecision
-    target_platform: str
-    project_id: str
-    user_id: str
-    # When omitted, the worker uses the transcript_words stored in the project's edit_decisions.
-    transcript_words: Optional[List[dict]] = None
+# ─── Supabase Storage ─────────────────────────────────────────────────────────
+
+def _storage_url(sb_url: str, bucket: str, path: str) -> str:
+    return f"{sb_url}/storage/v1/object/{bucket}/{quote(path)}"
 
 
-# ─── Utilities ────────────────────────────────────────────────────────────────
+def _storage_download(sb_url: str, sb_key: str, bucket: str, path: str, dest: str,
+                      missing_message: Optional[str] = None) -> None:
+    headers = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}"}
+    with requests.get(_storage_url(sb_url, bucket, path), headers=headers, stream=True, timeout=180) as r:
+        if missing_message and r.status_code in (400, 404):
+            raise PermanentError(missing_message)
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+
+
+def _storage_upload(sb_url: str, sb_key: str, bucket: str, path: str, src: str,
+                    content_type: str = "video/mp4") -> None:
+    headers = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}",
+               "Content-Type": content_type, "x-upsert": "true"}
+    for attempt in range(3):
+        try:
+            with open(src, "rb") as f:
+                r = requests.post(_storage_url(sb_url, bucket, path), headers=headers, data=f, timeout=600)
+            if not r.ok:
+                raise RuntimeError(f"Upload to {bucket} failed ({r.status_code}): {r.text[:400]}")
+            return
+        except requests.exceptions.ConnectionError:
+            if attempt == 2:
+                raise
+            print(f"[upload] connection error, retrying in 5s (attempt {attempt + 1}/3)...")
+            time.sleep(5)
+
+
+def _storage_remove(sb_url: str, sb_key: str, bucket: str, paths: list) -> None:
+    r = requests.delete(
+        f"{sb_url}/storage/v1/object/{bucket}",
+        headers=_sb_headers(sb_key),
+        json={"prefixes": paths},
+        timeout=60,
+    )
+    r.raise_for_status()
+
 
 def _download(url: str, dest: str) -> None:
+    """Plain HTTP download (music tracks)."""
     r = requests.get(url, stream=True, timeout=180)
     r.raise_for_status()
     with open(dest, "wb") as f:
@@ -278,32 +336,112 @@ def _download(url: str, dest: str) -> None:
             f.write(chunk)
 
 
-def _ingest_sources(video_urls: list, work: str) -> list:
+# ─── Ingest with stored mezzanines ────────────────────────────────────────────
+
+@dataclass
+class Source:
+    """One uploaded clip, ready to cut: mezzanine, its MediaInfo and the 540p proxy."""
+    path: str
+    info: ingest.MediaInfo
+    proxy: str
+
+
+def _asset_key(source_path: str) -> str:
+    return hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:16]
+
+
+def _stored_assets(sb_url: str, sb_key: str, project_id: str) -> dict:
+    r = requests.get(
+        f"{sb_url}/rest/v1/media_assets",
+        headers=_sb_headers(sb_key),
+        params={"project_id": f"eq.{project_id}", "select": "source_path,mezzanine_path,proxy_path,info"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    return {row["source_path"]: row for row in r.json()}
+
+
+def _save_asset(sb_url: str, sb_key: str, project: dict, source_path: str, src: Source) -> None:
+    """Upload the mezzanine and proxy to the media bucket and record them in media_assets."""
+    key = f"{project['user_id']}/{project['id']}/{_asset_key(source_path)}"
+    mezz_path = f"{key}/mezzanine.mp4"
+    proxy_path = f"{key}/proxy_{ingest.PROXY_HEIGHT}p.mp4"
+    _storage_upload(sb_url, sb_key, MEDIA_BUCKET, mezz_path, src.path)
+    _storage_upload(sb_url, sb_key, MEDIA_BUCKET, proxy_path, src.proxy)
+    r = requests.post(
+        f"{sb_url}/rest/v1/media_assets",
+        headers={**_sb_headers(sb_key), "Prefer": "resolution=merge-duplicates,return=minimal"},
+        params={"on_conflict": "project_id,source_path"},
+        json={
+            "project_id": project["id"],
+            "user_id": project["user_id"],
+            "source_path": source_path,
+            "mezzanine_path": mezz_path,
+            "proxy_path": proxy_path,
+            "info": asdict(src.info),
+        },
+        timeout=15,
+    )
+    r.raise_for_status()
+
+
+def _ingest_sources(project: dict, work: str) -> list:
     """
-    Download each clip and convert it to a mezzanine (see ingest.py).
-    Returns [(mezzanine_path, MediaInfo)], in upload order. Originals are deleted
-    once converted to keep disk use down.
+    Return [Source] for every clip in project.video_urls, in upload order.
+
+    The first time, each clip is downloaded from the videos bucket, converted to a
+    mezzanine (ingest.py) with a 540p proxy, and both are stored in the media
+    bucket. Retries and re-renders download those instead of converting again.
+    Storing is best effort: if it fails, the job carries on with the local files.
     """
-    if not video_urls:
+    sb_url, sb_key = _supabase_creds()
+    paths = project.get("video_urls") or []
+    if not paths:
         raise ingest.IngestError("No video files were provided.")
+    try:
+        stored = _stored_assets(sb_url, sb_key, project["id"])
+    except Exception as e:
+        print(f"[ingest] could not read stored assets, converting from scratch: {e}")
+        stored = {}
+
     out = []
-    for i, url in enumerate(video_urls):
-        raw = os.path.join(work, f"raw_{i}")
+    for i, source_path in enumerate(paths):
         mezz = os.path.join(work, f"src_{i}.mp4")
-        _download(url, raw)
-        label = f"Clip {i + 1}" if len(video_urls) > 1 else "Your clip"
+        proxy = os.path.join(work, f"proxy_{i}.mp4")
+        label = f"Clip {i + 1}" if len(paths) > 1 else "Your clip"
+
+        row = stored.get(source_path)
+        if row:
+            try:
+                _storage_download(sb_url, sb_key, MEDIA_BUCKET, row["mezzanine_path"], mezz)
+                _storage_download(sb_url, sb_key, MEDIA_BUCKET, row["proxy_path"], proxy)
+                out.append(Source(mezz, ingest.MediaInfo(**row["info"]), proxy))
+                print(f"[ingest] {label}: reused stored mezzanine")
+                continue
+            except Exception as e:
+                print(f"[ingest] {label}: stored mezzanine unusable ({e}); converting again")
+
+        raw = os.path.join(work, f"raw_{i}")
+        _storage_download(sb_url, sb_key, "videos", source_path, raw,
+                          missing_message=f"{label} is missing from storage. Please upload it again.")
         info = ingest.normalise(raw, mezz, label=label)
         try:
             os.remove(raw)
         except OSError:
             pass
-        out.append((mezz, info))
+        ingest.make_video_proxy(mezz, proxy)
+        src = Source(mezz, info, proxy)
+        try:
+            _save_asset(sb_url, sb_key, project, source_path, src)
+        except Exception as e:
+            print(f"[ingest] {label}: could not store mezzanine, continuing: {e}")
+        out.append(src)
     return out
 
 
-def _user_error_message(exc: Exception, tb: str) -> str:
-    """Plain message for clip problems; type + last frame for everything else."""
-    if isinstance(exc, ingest.IngestError):
+def _user_error_message(exc: BaseException, tb: str) -> str:
+    """Plain message for clip and job problems; type + last frame for everything else."""
+    if isinstance(exc, (ingest.IngestError, PermanentError)):
         return str(exc)
     last_loc = next(
         (ln.strip() for ln in reversed(tb.splitlines()) if ln.strip().startswith("File")),
@@ -313,7 +451,7 @@ def _user_error_message(exc: Exception, tb: str) -> str:
 
 
 def _duration(path: str) -> float:
-    r = subprocess.run(
+    r = procs.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", path],
         capture_output=True, text=True,
@@ -330,28 +468,9 @@ def _vf(platform: str) -> str:
     return "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
 
 
-def _upload_supabase(path: str, supabase_url: str, key: str, dest: str) -> None:
-    for attempt in range(3):
-        try:
-            with open(path, "rb") as f:
-                r = requests.post(
-                    f"{supabase_url}/storage/v1/object/renders/{dest}",
-                    headers={"Authorization": f"Bearer {key}", "Content-Type": "video/mp4", "x-upsert": "true"},
-                    data=f, timeout=600,
-                )
-            if not r.ok:
-                raise RuntimeError(f"Supabase upload failed ({r.status_code}): {r.text[:400]}")
-            return
-        except requests.exceptions.ConnectionError as e:
-            if attempt == 2:
-                raise
-            print(f"[upload] DNS/connection error, retrying in 5s (attempt {attempt + 1}/3)...")
-            time.sleep(5)
-
-
 def _has_audio_stream(path: str) -> bool:
     """Return True if the file contains at least one audio stream."""
-    r = subprocess.run(
+    r = procs.run(
         ["ffprobe", "-v", "error", "-select_streams", "a:0",
          "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
         capture_output=True, text=True,
@@ -392,7 +511,7 @@ def _ffmpeg_cut(src: str, ls: float, le: float, vf_str: str, out: str, speed: fl
         cmd += ["-an"]
 
     cmd.append(out)
-    subprocess.run(cmd, check=True, capture_output=True)
+    procs.run(cmd, check=True, capture_output=True)
 
 
 # ─── Whisper transcription (local, open source) ───────────────────────────────
@@ -417,7 +536,7 @@ def _transcribe_sources(ingested: list, work: str) -> tuple:
     the renderer cuts from.
     """
     combined = os.path.join(work, "combined.mp4")
-    ingest.concat_copy([p for p, _ in ingested], combined)
+    ingest.concat_copy([s.path for s in ingested], combined)
     audio_proxy = os.path.join(work, "audio_16k.wav")
     ingest.make_audio_proxy(combined, audio_proxy)
     try:
@@ -608,7 +727,7 @@ def _get_music_track(supabase_url: str, key: str, energy_level: int, platform: s
 def _apply_watermark(video_path: str, out_path: str) -> bool:
     """Burn a subtle 'flicko.app' text watermark into the bottom-left corner for free-tier videos."""
     try:
-        subprocess.run(
+        procs.run(
             [
                 "ffmpeg", "-y", "-i", video_path,
                 "-vf",
@@ -635,7 +754,7 @@ def _apply_watermark(video_path: str, out_path: str) -> bool:
 def _mix_music(video_path: str, music_path: str, out_path: str, voice_vol: float = 0.55, music_vol: float = 0.22) -> bool:
     """Mix background music into video. Lowers original audio and layers music at lower volume."""
     try:
-        subprocess.run(
+        procs.run(
             [
                 "ffmpeg", "-y",
                 "-i", video_path,
@@ -739,7 +858,7 @@ def _run_remotion(
         ]
 
     try:
-        result = subprocess.run(
+        result = procs.run(
             render_cmd,
             cwd=RENDERER_DIR,
             capture_output=True,
@@ -890,7 +1009,7 @@ def remap_words_to_output(tx_words: list, segs: list, seg_durations: list) -> li
 
 def _do_render(
     job_id: str,
-    video_urls: list,
+    ingested: list,
     ed: EditDecision,
     platform: str,
     project_id: str,
@@ -899,25 +1018,19 @@ def _do_render(
     supabase_key: str,
     tx_words: Optional[list],
     user_tier: str = "free",
-    ingested: Optional[list] = None,
-):
+) -> str:
     """
-    Renders a video and writes the final status directly to Supabase.
-    Raises an exception on failure so callers can handle it.
-
-    `ingested` is the [(mezzanine_path, MediaInfo)] list from _ingest_sources when
-    the caller already has it (the /process pipeline); otherwise the clips are
-    downloaded and normalised here. Either way the timeline is identical.
+    Cut, reframe and render `ingested` ([Source] from _ingest_sources) as `ed`
+    describes, upload the result to the renders bucket and return its path.
+    Raises on failure; the job runner records the outcome (finish_job).
     """
     work = None
     try:
-        work = tempfile.mkdtemp(prefix=f"flicko_{project_id[:8]}_")
+        work = tempfile.mkdtemp(prefix=f"flicko_{project_id[:8]}_r_")
 
         # 1. Mezzanine sources (normalised: 30 fps, rotation applied, audio always present)
-        if ingested is None:
-            ingested = _ingest_sources(video_urls, work)
-        sources = [p for p, _ in ingested]
-        infos = [info for _, info in ingested]
+        sources = [s.path for s in ingested]
+        infos = [s.info for s in ingested]
         src_durs = [info.duration for info in infos]
         cumul, acc = [], 0.0
         for d in src_durs:
@@ -926,7 +1039,6 @@ def _do_render(
 
         vf_str = _vf(platform)
         is_vertical = platform in ("tiktok", "reels", "shorts")
-        face_proxies: dict = {}  # source index -> low-res proxy for face detection
 
         # 2. Extract segments in Claude's editorial order
         segs = sorted(ed.segments, key=lambda s: s.order)
@@ -948,13 +1060,9 @@ def _do_render(
             seg_vf = vf_str
             if is_vertical:
                 try:
-                    # Detect on a 360p proxy (same timeline, far cheaper to decode);
+                    # Detect on the stored 540p proxy (same timeline, far cheaper to decode);
                     # face_x is a fraction of width, so it applies to the mezzanine as-is.
-                    if src_i not in face_proxies:
-                        proxy = os.path.join(work, f"proxy_{src_i}.mp4")
-                        ingest.make_video_proxy(sources[src_i], proxy)
-                        face_proxies[src_i] = proxy
-                    face_result = _detect_subject_x_window(face_proxies[src_i], ls, le)
+                    face_result = _detect_subject_x_window(ingested[src_i].proxy, ls, le)
                     if face_result is not None:
                         face_x = face_result[0]
                         src_w, src_h = infos[src_i].width, infos[src_i].height
@@ -971,7 +1079,7 @@ def _do_render(
                 extracted_segs.append(seg)
 
         if not extracted:
-            raise ValueError("No segments extracted — check edit_decision timestamps")
+            raise PermanentError("None of the chosen moments fall inside your clips. Please retry the edit.")
 
         # 3. Remap transcript words to output timeline
         out_words = remap_words_to_output(tx_words or [], extracted_segs, ext_durs)
@@ -1018,107 +1126,43 @@ def _do_render(
 
         # 5. Upload to Supabase renders bucket — path starts with user_id so RLS policy allows signed URL creation
         dest_path = f"{user_id}/{project_id}/output_{job_id[:8]}.mp4"
-        _upload_supabase(final, supabase_url, supabase_key, dest_path)
-
-        # Write completion directly to Supabase — no in-memory state needed
-        _update_project(supabase_url, supabase_key, project_id, {
-            "status": "done",
-            "render_url": dest_path,
-        })
+        _storage_upload(supabase_url, supabase_key, "renders", dest_path, final)
         print(f"[flicko-worker] render {job_id} done → {dest_path} (renderer: {renderer_used})")
-
-    except Exception as exc:
-        print(f"[flicko-worker] render {job_id} failed:\n{traceback.format_exc()}")
-        raise  # let caller write the failed status
+        return dest_path
     finally:
         if work and os.path.exists(work):
             shutil.rmtree(work, ignore_errors=True)
 
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
+# Jobs arrive through public.jobs, not HTTP. /health is public and says nothing
+# about the queue; queue state is on the signed /internal/queue route and in logs.
 
 @app.get("/health")
 def health():
-    remotion_ready = os.path.isdir(os.path.join(RENDERER_DIR, "node_modules"))
-    return {
-        "ok": True,
-        "whisper_model": WHISPER_MODEL_SIZE,
-        "whisper_status": "loaded" if _whisper_model else "loads on first transcription",
-        "remotion": "ready" if remotion_ready else "run: cd backend/renderer && npm install",
-        "active_threads": threading.active_count(),
-    }
+    return {"status": "ok"}
 
 
-@app.post("/transcribe", dependencies=[Depends(verify_signature)])
-def transcribe(req: TranscribeRequest):
-    work = None
-    try:
-        work = tempfile.mkdtemp(prefix="flicko_tx_")
-        try:
-            ingested = _ingest_sources(req.video_urls, work)
-        except ingest.IngestError as e:
-            raise HTTPException(422, str(e))
-        total_dur = sum(info.duration for _, info in ingested)
-        transcript_text, transcript_words = _transcribe_sources(ingested, work)
-
-        if not transcript_text:
-            transcript_text = "[Transcription failed — install faster-whisper: pip install faster-whisper]"
-
-        return {
-            "transcript": transcript_text,
-            "duration_seconds": total_dur,
-            "openshorts_clips": [],
-            "transcript_words": transcript_words,
-        }
-    finally:
-        if work and os.path.exists(work):
-            shutil.rmtree(work, ignore_errors=True)
-
-
-@app.post("/render", dependencies=[Depends(verify_signature)])
-def render(req: RenderRequest):
-    job_id = str(uuid.uuid4())
+@app.get("/internal/queue", dependencies=[Depends(verify_signature)])
+def queue_status():
     sb_url, sb_key = _supabase_creds()
-
-    project = _fetch_project(req.project_id, req.user_id)
-    if project is None:
-        raise HTTPException(404, "Project not found for this user")
-
-    # Fall back to the word timings saved with the project so re-renders keep captions.
-    tx_words = req.transcript_words
-    if not tx_words:
-        tx_words = (project.get("edit_decisions") or {}).get("transcript_words") or None
-
-    def _run():
-        try:
-            _do_render(
-                job_id,
-                req.video_urls,
-                req.edit_decision,
-                req.target_platform,
-                req.project_id,
-                req.user_id,
-                sb_url,
-                sb_key,
-                tx_words,
-                _fetch_tier(req.user_id),
-            )
-        except Exception as exc:
-            tb = traceback.format_exc()
-            print(f"[render] {job_id} failed:\n{tb}")
-            _update_project(sb_url, sb_key, req.project_id, {
-                "status": "failed",
-                "error_message": _user_error_message(exc, tb),
-            })
-
-    threading.Thread(target=_run, daemon=True).start()
-    return {"job_id": job_id, "ok": True}
-
-
-@app.get("/render/{job_id}")
-def get_render(job_id: str):
-    # This endpoint is deprecated — status is now read directly from Supabase projects table.
-    raise HTTPException(410, "Poll project status via Supabase, not this endpoint")
+    r = requests.get(
+        f"{sb_url}/rest/v1/jobs",
+        headers=_sb_headers(sb_key),
+        params={"status": "in.(queued,running)", "select": "id,kind,status,attempts,stage,locked_by,created_at",
+                "order": "created_at.asc", "limit": "200"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    active = r.json()
+    return {
+        "worker_id": _runner.worker_id if _runner else None,
+        "consumers": _runner.concurrency if _runner else 0,
+        "held": dict(_runner.held) if _runner else {},
+        "queued": sum(1 for j in active if j["status"] == "queued"),
+        "running": sum(1 for j in active if j["status"] == "running"),
+        "jobs": active,
+    }
 
 
 # ─── Editor system prompt ─────────────────────────────────────────────────────
@@ -1222,24 +1266,6 @@ TRANSITION: cut | fade | zoom | swipe
 AUDIO: trending_sound | keep_original | voiceover
 CAPTION: bold_center | minimal_bottom | viral_highlight | professional | none
 SPEED: 0.5 | 1.0 | 2.0"""
-
-
-# ─── Supabase project update (REST, no SDK needed) ────────────────────────────
-
-def _update_project(supabase_url: str, key: str, project_id: str, payload: dict) -> None:
-    r = requests.patch(
-        f"{supabase_url}/rest/v1/projects?id=eq.{project_id}",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "apikey": key,
-            "Content-Type": "application/json",
-            "Prefer": "return=minimal",
-        },
-        json=payload,
-        timeout=30,
-    )
-    if not r.ok:
-        print(f"[supabase] update failed {r.status_code}: {r.text[:200]}")
 
 
 # ─── Style preset prompts ─────────────────────────────────────────────────────
@@ -1374,129 +1400,94 @@ def _make_edit_decision(
     raise last_exc
 
 
-# ─── Full pipeline endpoint (all stages on Railway) ───────────────────────────
+# ─── Job handlers (claimed from public.jobs by jobqueue.Runner) ───────────────
+# Stage order, resume and retries live in jobqueue.py; these are the real stages.
+# Every project write goes through ctx.write (fenced by locked_by) or finish_job.
 
-class CreatorPattern(BaseModel):
-    pattern_text: str
-    confidence: float
-    pattern_category: str
+class _PipelineOps:
+    def __init__(self, project: dict, work: str) -> None:
+        self.project = project
+        self.work = work
 
+    def ingest(self, ctx: "jobqueue.JobContext") -> list:
+        return _ingest_sources(self.project, self.work)
 
-class ProcessRequest(BaseModel):
-    video_urls: List[str]
-    content_context: str
-    desired_outcome: str
-    target_platform: str
-    audio_preference: str
-    project_id: str
-    user_id: str
-    has_voice_clone: bool = False
-    creator_patterns: Optional[List[CreatorPattern]] = None
-    style_preset: Optional[str] = None
+    def transcribe(self, ctx: "jobqueue.JobContext", media: list) -> dict:
+        total, bounds = 0.0, []  # (start, end) per clip on the mezzanine timeline
+        for s in media:
+            bounds.append([total, total + s.info.duration])
+            total += s.info.duration
+        text, words = _transcribe_sources(media, self.work)
+        ctx.guard.check()  # Whisper runs in-process; stop here if the lease went meanwhile
+        return {
+            "text": text or "[Transcription unavailable]",
+            "words": words,
+            "duration": total,
+            "clip_boundaries": bounds,
+        }
 
-
-def _do_process(job_id: str, req: ProcessRequest) -> None:
-    sb_url, sb_key = _supabase_creds()
-    pid = req.project_id
-
-    def status(s: str, extra: Optional[dict] = None) -> None:
-        payload: dict = {"status": s}
-        if extra:
-            payload.update(extra)
-        _update_project(sb_url, sb_key, pid, payload)
-
-    work = None
-    try:
-        # Stage 1: Transcription
-        status("transcribing")
-        work = tempfile.mkdtemp(prefix=f"flicko_{pid[:8]}_")
-        ingested = _ingest_sources(req.video_urls, work)
-
-        total_dur = 0.0
-        clip_boundaries = []  # list of (start_sec, end_sec) per clip, on the mezzanine timeline
-        for _, info in ingested:
-            clip_boundaries.append((total_dur, total_dur + info.duration))
-            total_dur += info.duration
-
-        transcript_text, transcript_words = _transcribe_sources(ingested, work)
-        if not transcript_text:
-            transcript_text = "[Transcription unavailable]"
-
-        _update_project(sb_url, sb_key, pid, {"transcript": transcript_text})
-
-        # Stage 2: Analyze (status beat for UI)
-        status("analyzing")
-
-        # Stage 3: Claude edit decision
-        status("deciding")
+    def decide(self, ctx: "jobqueue.JobContext", tx: dict) -> dict:
         anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not anthropic_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set on worker")
-
-        patterns_payload = [p.dict() for p in req.creator_patterns] if req.creator_patterns else None
-        decision_dict = _make_edit_decision(
+        p = self.project
+        decision = _make_edit_decision(
             api_key=anthropic_key,
-            transcript=transcript_text,
-            content_context=req.content_context,
-            desired_outcome=req.desired_outcome,
-            target_platform=req.target_platform,
-            audio_preference=req.audio_preference,
-            duration_seconds=total_dur,
-            has_voice_clone=req.has_voice_clone,
-            creator_patterns=patterns_payload,
-            clip_boundaries=clip_boundaries,
-            style_preset=req.style_preset,
+            transcript=tx["text"],
+            content_context=p["content_context"],
+            desired_outcome=p["desired_outcome"],
+            target_platform=p["target_platform"],
+            audio_preference=p["audio_preference"],
+            duration_seconds=tx["duration"],
+            has_voice_clone=bool(ctx.payload.get("has_voice_clone")),
+            creator_patterns=ctx.payload.get("creator_patterns") or None,
+            clip_boundaries=[tuple(b) for b in tx["clip_boundaries"]],
+            style_preset=p.get("style_preset"),
         )
-        # Store duration and word timestamps so the refinement flow can reconstruct
-        # captions without re-downloading or re-transcribing the source videos
-        decision_dict["video_duration_seconds"] = total_dur
-        decision_dict["transcript_words"] = transcript_words
-        _update_project(sb_url, sb_key, pid, {"edit_decisions": decision_dict})
+        # Stored with the decision so re-renders keep captions without re-transcribing.
+        decision["video_duration_seconds"] = tx["duration"]
+        decision["transcript_words"] = tx["words"]
+        return decision
 
-        # Stage 4: Edit + render
-        status("editing")
-        ed = EditDecision(**decision_dict)
+    def load_decision(self, ctx: "jobqueue.JobContext") -> dict:
+        decision = self.project.get("edit_decisions")
+        if not decision:
+            raise PermanentError("This project has no edit to render yet.")
+        return decision
 
-        render_job_id = str(uuid.uuid4())
-        status("rendering")
-
-        # _do_render raises on failure and writes "done" to Supabase on success
-        _do_render(
-            render_job_id,
-            req.video_urls,
+    def render(self, ctx: "jobqueue.JobContext", media: list, decision: dict) -> dict:
+        ed = EditDecision(**decision)
+        sb_url, sb_key = _supabase_creds()
+        dest = _do_render(
+            ctx.id,
+            media,
             ed,
-            req.target_platform,
-            pid,
-            req.user_id,
+            self.project["target_platform"],
+            ctx.project_id,
+            ctx.user_id,
             sb_url,
             sb_key,
-            transcript_words,
-            _fetch_tier(req.user_id),
-            ingested=ingested,  # reuse the mezzanines instead of downloading again
+            decision.get("transcript_words") or None,
+            _fetch_tier(ctx.user_id),
         )
+        return {"render_url": dest}
 
-        # Charge the edit only once the first render has succeeded.
-        _record_completed_edit(req.user_id)
 
-    except Exception as exc:
-        tb = traceback.format_exc()
-        print(f"[process] {pid} failed:\n{tb}")
-        _update_project(sb_url, sb_key, pid, {
-            "status": "failed",
-            "error_message": _user_error_message(exc, tb),
-        })
+def _run_job(ctx: "jobqueue.JobContext", pipeline) -> dict:
+    work = tempfile.mkdtemp(prefix=f"flicko_{ctx.project_id[:8]}_")
+    try:
+        project = _load_project(ctx.project_id)
+        return pipeline(ctx, _PipelineOps(project, work))
     finally:
-        if work and os.path.exists(work):
-            shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
 
 
-@app.post("/process", dependencies=[Depends(verify_signature)])
-def process_video(req: ProcessRequest):
-    if _fetch_project(req.project_id, req.user_id) is None:
-        raise HTTPException(404, "Project not found for this user")
-    job_id = str(uuid.uuid4())
-    threading.Thread(target=_do_process, args=(job_id, req), daemon=True).start()
-    return {"ok": True, "job_id": job_id}
+def _handle_process(ctx: "jobqueue.JobContext") -> dict:
+    return _run_job(ctx, jobqueue.run_process)
+
+
+def _handle_render(ctx: "jobqueue.JobContext") -> dict:
+    return _run_job(ctx, jobqueue.run_render)
 
 
 if __name__ == "__main__":

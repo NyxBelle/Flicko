@@ -36,6 +36,20 @@ jobs:
     name: Backend — syntax check
     runs-on: ubuntu-latest
 
+    # Throwaway Postgres for the job-queue SQL tests (tests/test_queue_sql.py).
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
 
@@ -44,17 +58,20 @@ jobs:
           python-version: "3.11"
 
       - name: Check Python syntax
-        run: python -m py_compile backend/flicko_worker.py backend/ingest.py
+        run: python -m py_compile backend/flicko_worker.py backend/ingest.py backend/jobqueue.py backend/procs.py
 
       - name: Install core deps
-        run: pip install fastapi pydantic pytest
+        run: pip install fastapi pydantic pytest requests "psycopg[binary]"
 
-      - name: Validate FastAPI app imports
-        run: python -c "import ast; ast.parse(open('backend/flicko_worker.py').read()); print('AST OK')"
+      - name: Import the worker module
+        working-directory: backend
+        run: python -c "import flicko_worker; print('import OK')"
 
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Ingest tests
+      - name: Tests (ingest, job queue consumer, queue SQL)
         working-directory: backend
-        run: python -m pytest tests -q
+        env:
+          FLICKO_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: python -m pytest tests -q -rs

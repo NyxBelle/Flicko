@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createServiceSupabase } from "@supabase/supabase-js";
 import type { EditDecision, Project } from "@/types";
-import { callWorker } from "@/lib/worker";
+import { enqueueJob } from "@/lib/jobs";
 
 function serviceClient() {
   return createServiceSupabase(
@@ -63,18 +63,6 @@ export async function POST(req: NextRequest) {
     const p = project as Project;
     if (!p.edit_decisions) return NextResponse.json({ error: "No edit decisions to adjust" }, { status: 400 });
 
-    const videoSignedUrls: string[] = [];
-    for (const path of p.video_urls) {
-      const { data: signed } = await supabase.storage
-        .from("videos")
-        .createSignedUrl(path, 25200);
-      if (signed) videoSignedUrls.push(signed.signedUrl);
-    }
-
-    if (videoSignedUrls.length === 0) {
-      return NextResponse.json({ error: "No video files found" }, { status: 400 });
-    }
-
     // The stored decision also carries transcript_words and video_duration_seconds;
     // spreading it keeps them, so captions survive the re-render.
     const stored = p.edit_decisions as EditDecision & {
@@ -85,33 +73,19 @@ export async function POST(req: NextRequest) {
     };
 
     const db = serviceClient();
-    await db.from("projects").update({
-      edit_decisions: updatedDecision as unknown as Record<string, unknown>,
-      status: "rendering",
-      render_url: null,
-      error_message: null,
-    }).eq("id", projectId);
-
-    // Fire render to worker — worker updates Supabase directly on completion.
-    // Client-side polling in project/[id]/page.tsx handles the rest.
-    const renderRes = await callWorker("/render", {
-      video_urls:       videoSignedUrls,
-      edit_decision:    updatedDecision,
-      target_platform:  p.target_platform,
-      project_id:       projectId,
-      user_id:          user.id,
-      transcript_words: stored.transcript_words ?? null,
+    // Save the change and queue the render in one transaction (public.enqueue_job).
+    // The worker renders with the project's current decision when it claims the job.
+    const result = await enqueueJob(db, {
+      userId: user.id,
+      projectId,
+      kind: "render",
+      projectPatch: { edit_decisions: updatedDecision },
     });
-
-    if (!renderRes.ok) {
-      const errText = await renderRes.text();
-      await db.from("projects")
-        .update({ status: "failed", error_message: `Worker error: ${errText.slice(0, 300)}` })
-        .eq("id", projectId);
-      return NextResponse.json({ error: "Worker failed to start render" }, { status: 500 });
+    if (!result.ok) {
+      return NextResponse.json({ error: result.message }, { status: result.status });
     }
 
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, jobId: result.jobId });
   } catch (err) {
     console.error("[adjust route]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
