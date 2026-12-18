@@ -57,9 +57,9 @@ jobs:
           mkdir -p /tmp/gen
           npx --yes -p json-schema-to-typescript@15.0.4 json2ts \
             -i schema/edit-document.v1.json -o /tmp/gen/edit-document.ts
-          pip install "datamodel-code-generator==0.26.5"
+          pip install "datamodel-code-generator==0.26.5" "black==24.10.0" "isort==5.13.2"
           datamodel-codegen --input schema/edit-document.v1.json --input-file-type jsonschema \
-            --output-model-type pydantic_v2.BaseModel --extra-fields forbid --use-annotated \
+            --output-model-type pydantic_v2.BaseModel --use-annotated \
             --use-title-as-name --target-python-version 3.11 --disable-timestamp \
             --output /tmp/gen/edit_document.py
 

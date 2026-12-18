@@ -301,6 +301,31 @@ export default function ProjectPage({ params }: ProjectPageProps) {
     }
   };
 
+  const handleRestore = async (versionId: string) => {
+    if (!projectId) return;
+    try {
+      const res = await fetch("/api/projects/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId, versionId }),
+      });
+      if (!res.ok) throw new Error(await errorFrom(res, "Could not restore that version. Please try again."));
+      const body = await res.json() as { rendered?: boolean };
+      setSignedUrl(null);
+      if (body.rendered) {
+        await fetchProject(projectId);
+        toast.success("Restored");
+      } else {
+        toast.success("Restoring: rendering that version…");
+        setProject(p => p ? { ...p, status: "queued" } : p);
+        if (intervalRef.current) clearInterval(intervalRef.current);
+        intervalRef.current = setInterval(() => fetchProject(projectId), 4000);
+      }
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  };
+
   // ── Render ─────────────────────────────────────────────────────────────────
 
   if (!project) return <LoadingSkeleton />;

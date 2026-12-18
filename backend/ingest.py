@@ -29,7 +29,7 @@ import os
 import subprocess
 
 import procs
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence
 
 TARGET_FPS = 30
@@ -276,7 +276,7 @@ def normalise(src: str, dst: str, label: str = "This clip") -> MediaInfo:
         f"{' HDR' if info.is_hdr else ''}{'' if info.has_audio else ' no-audio'}"
         f" -> {out.width}x{out.height} {out.duration:.2f}s"
     )
-    out.source_fps = info.fps
+    out = replace(out, source_fps=info.fps)
     return out
 
 

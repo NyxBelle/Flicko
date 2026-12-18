@@ -19,7 +19,7 @@ function headPlan(head: unknown): Record<string, unknown> | null {
   const row = (Array.isArray(head) ? head[0] : head) as { document?: unknown } | null;
   if (!row?.document) return null;
   try {
-    return toPlan(upgrade(row.document) as EditDocument) as unknown as Record<string, unknown>;
+    return toPlan(upgrade(row.document) as unknown as EditDocument) as unknown as Record<string, unknown>;
   } catch {
     return null;
   }

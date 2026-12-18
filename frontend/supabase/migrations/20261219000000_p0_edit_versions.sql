@@ -32,9 +32,9 @@ alter table public.media_assets add column if not exists words jsonb not null de
 create table if not exists public.edit_versions (
   id              uuid primary key default gen_random_uuid(),
   project_id      uuid not null references public.projects(id) on delete cascade,
-  -- No cascade from profiles or jobs: rows leave only through the project cascade,
-  -- which also covers account deletion (profiles -> projects -> edit_versions).
-  user_id         uuid not null references public.profiles(id),
+  -- Account deletion reaches versions twice (profiles -> projects -> versions and
+  -- profiles -> versions); both cascade, and the trigger below allows either.
+  user_id         uuid not null references public.profiles(id) on delete cascade,
   number          integer not null check (number >= 1),
   parent_id       uuid references public.edit_versions(id),
   source          text not null check (source in ('process', 'refine', 'adjust', 'studio')),
@@ -63,8 +63,9 @@ begin
   if tg_op = 'UPDATE' then
     raise exception 'edit_versions rows are immutable';
   end if;
-  if exists (select 1 from public.projects where id = old.project_id) then
-    raise exception 'edit_versions rows are removed only with their project';
+  if exists (select 1 from public.projects where id = old.project_id)
+     and exists (select 1 from public.profiles where id = old.user_id) then
+    raise exception 'edit_versions rows are removed only with their project or account';
   end if;
   return old;
 end;

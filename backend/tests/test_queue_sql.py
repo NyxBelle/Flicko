@@ -598,15 +598,18 @@ def test_versions_cannot_be_changed_or_deleted_but_go_with_their_project(conn):
     v = head(conn, pid)
     with pytest.raises(psycopg.errors.RaiseException, match="immutable"):
         conn.execute("update public.edit_versions set feedback = 'x' where id = %s", (v,))
-    with pytest.raises(psycopg.errors.RaiseException, match="only with their project"):
+    with pytest.raises(psycopg.errors.RaiseException, match="only with their project or account"):
         conn.execute("delete from public.edit_versions where id = %s", (v,))
 
+    # A second version (its parent is the first) goes too.
+    conn.execute("select public._add_version(%s::uuid, %s::uuid, %s::jsonb, 'refine')", (pid, uid, Jsonb(doc("v2"))))
     conn.execute("delete from public.projects where id = %s", (pid,))
     assert conn.execute("select count(*) as n from public.edit_versions").fetchone()["n"] == 0
 
     # Deleting the account removes projects, and with them their versions.
     pid2 = make_project(conn, uid, decided=True)
     assert pid2
+    conn.execute("select public._add_version(%s::uuid, %s::uuid, %s::jsonb, 'refine')", (pid2, uid, Jsonb(doc("v2"))))
     conn.execute("delete from auth.users where id = %s", (uid,))
     assert conn.execute("select count(*) as n from public.edit_versions").fetchone()["n"] == 0
 
