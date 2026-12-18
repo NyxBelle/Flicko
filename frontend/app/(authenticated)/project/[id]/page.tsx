@@ -13,6 +13,7 @@ interface ProjectPageProps {
 }
 
 const PROCESSING_STATUSES = new Set([
+  "queued",
   "transcribing",
   "analyzing",
   "deciding",
@@ -91,6 +92,36 @@ function ErrorState({ message, onRetry, retrying }: { message: string; onRetry: 
   );
 }
 
+// ── Waiting for a worker ──────────────────────────────────────────────────────
+
+function QueueBanner({ ahead }: { ahead: number | null }) {
+  const detail =
+    ahead === null ? "" : ahead === 0 ? " · you're next" : ` · ${ahead} ahead of you`;
+  return (
+    <div
+      role="status"
+      style={{
+        maxWidth: 1000,
+        margin: "0 auto 24px",
+        padding: "12px 16px",
+        borderRadius: 12,
+        border: "1px solid var(--line-2)",
+        color: "var(--muted)",
+        fontSize: 14,
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+      }}
+    >
+      <span className="spin" style={{ width: 12, height: 12, border: "2px solid var(--line-2)", borderTopColor: "var(--ink)", borderRadius: 99, display: "inline-block" }} />
+      <span>
+        <strong style={{ color: "var(--ink)", fontWeight: 600 }}>Waiting to start</strong>
+        {detail}
+      </span>
+    </div>
+  );
+}
+
 // ── Skeleton ──────────────────────────────────────────────────────────────────
 
 function LoadingSkeleton() {
@@ -119,6 +150,7 @@ export default function ProjectPage({ params }: ProjectPageProps) {
   const [retrying, setRetrying]   = useState(false);
   const [refining, setRefining]   = useState(false);
   const [hasBeenDone, setHasBeenDone] = useState(false);
+  const [queueAhead, setQueueAhead] = useState<number | null>(null);
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -146,6 +178,14 @@ export default function ProjectPage({ params }: ProjectPageProps) {
     if (!data) return;
     setProject(data as Project);
 
+    // "N ahead of you" while the job waits for a worker.
+    if (data.status === "queued") {
+      const { data: ahead } = await supabase.rpc("queue_position", { p_project_id: id });
+      setQueueAhead(typeof ahead === "number" ? ahead : null);
+    } else {
+      setQueueAhead(null);
+    }
+
     if (data.status === "done") {
       setHasBeenDone(true);
       if (data.render_url) {
@@ -167,14 +207,20 @@ export default function ProjectPage({ params }: ProjectPageProps) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  // Resume polling when project goes back to "rendering" (after an adjust)
+  // Resume polling when the project is working again (after a refine or adjust)
   useEffect(() => {
     if (!projectId || !project) return;
-    if (project.status === "rendering" && !intervalRef.current) {
+    if (PROCESSING_STATUSES.has(project.status) && !intervalRef.current) {
       intervalRef.current = setInterval(() => fetchProject(projectId), 4000);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project?.status]);
+
+  // Refusals (quota, 3 edits already running, still processing) come back with a message.
+  const errorFrom = async (res: Response, fallback: string) => {
+    const body = await res.json().catch(() => ({})) as { error?: string };
+    return body.error ?? fallback;
+  };
 
   const handleRetry = async () => {
     if (!projectId) return;
@@ -185,13 +231,14 @@ export default function ProjectPage({ params }: ProjectPageProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ projectId }),
       });
-      if (!res.ok) throw new Error("Retry failed");
+      if (!res.ok) throw new Error(await errorFrom(res, "Retry failed. Please try again."));
       toast.success("Retry started");
-      setProject(p => p ? { ...p, status: "transcribing" } : p);
+      setProject(p => p ? { ...p, status: "queued" } : p);
       setSignedUrl(null);
+      if (intervalRef.current) clearInterval(intervalRef.current);
       intervalRef.current = setInterval(() => fetchProject(projectId!), 4000);
-    } catch {
-      toast.error("Retry failed. Please try again.");
+    } catch (err) {
+      toast.error((err as Error).message);
     } finally {
       setRetrying(false);
     }
@@ -206,14 +253,14 @@ export default function ProjectPage({ params }: ProjectPageProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ projectId, feedback }),
       });
-      if (!res.ok) throw new Error("Refinement failed");
+      if (!res.ok) throw new Error(await errorFrom(res, "Could not apply feedback. Please try again."));
       toast.success("Flicko is refining your edit…");
       setSignedUrl(null);
-      setProject(p => p ? { ...p, status: "rendering" } : p);
+      setProject(p => p ? { ...p, status: "queued" } : p);
       if (intervalRef.current) clearInterval(intervalRef.current);
       intervalRef.current = setInterval(() => fetchProject(projectId), 4000);
-    } catch {
-      toast.error("Could not apply feedback. Please try again.");
+    } catch (err) {
+      toast.error((err as Error).message);
     } finally {
       setRefining(false);
     }
@@ -227,15 +274,15 @@ export default function ProjectPage({ params }: ProjectPageProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ projectId, changes }),
       });
-      if (!res.ok) throw new Error("Adjust failed");
+      if (!res.ok) throw new Error(await errorFrom(res, "Could not apply change. Please try again."));
 
       // Clear signed URL while re-rendering; resume polling
       setSignedUrl(null);
-      setProject(p => p ? { ...p, status: "rendering" } : p);
+      setProject(p => p ? { ...p, status: "queued" } : p);
       if (intervalRef.current) clearInterval(intervalRef.current);
       intervalRef.current = setInterval(() => fetchProject(projectId), 4000);
-    } catch {
-      toast.error("Could not apply change. Please try again.");
+    } catch (err) {
+      toast.error((err as Error).message);
     }
   };
 
@@ -278,6 +325,8 @@ export default function ProjectPage({ params }: ProjectPageProps) {
       </Link>
 
       {/* ── First-time processing: show the reasoning stream ─── */}
+      {project.status === "queued" && <QueueBanner ahead={queueAhead} />}
+
       {isProcessing && !hasBeenDone && (
         <EditingView project={project} />
       )}

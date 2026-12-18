@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createServiceSupabase } from "@supabase/supabase-js";
 import { makeEditDecision } from "@/lib/claude/editor";
-import { callWorker } from "@/lib/worker";
+import { enqueueJob } from "@/lib/jobs";
 import type { EditDecision, Project, RefinementEntry } from "@/types";
 
 // Claude calls can take up to ~30s; give the function room to breathe
@@ -19,6 +19,7 @@ function serviceClient() {
 export async function POST(req: NextRequest) {
   const db = serviceClient();
   let projectId: string | undefined;
+  let previousStatus: string | undefined;
 
   try {
     const supabase = await createServerClient();
@@ -45,6 +46,7 @@ export async function POST(req: NextRequest) {
     if (!p.edit_decisions || !p.transcript) {
       return NextResponse.json({ error: "Project not ready for refinement" }, { status: 400 });
     }
+    previousStatus = p.status;
 
     const ed = p.edit_decisions as EditDecision & {
       video_duration_seconds?: number;
@@ -63,7 +65,7 @@ export async function POST(req: NextRequest) {
     // Mark project as deciding so the UI immediately shows activity
     await db.from("projects").update({ status: "deciding" }).eq("id", projectId);
 
-    // Call Claude with refinement context
+    // Call Claude with refinement context (moves into the worker as a 'plan' job in P0.6)
     const updatedDecision = await makeEditDecision({
       transcript: p.transcript,
       contentContext: p.content_context,
@@ -82,16 +84,6 @@ export async function POST(req: NextRequest) {
     const newEntry: RefinementEntry = { feedback: feedback.trim(), applied_at: new Date().toISOString() };
     const history = [...((p.refinement_history ?? []) as RefinementEntry[]), newEntry];
 
-    // Generate signed URLs for re-render
-    const videoSignedUrls: string[] = [];
-    for (const path of p.video_urls) {
-      const { data: signed } = await supabase.storage.from("videos").createSignedUrl(path, 25200);
-      if (signed) videoSignedUrls.push(signed.signedUrl);
-    }
-    if (videoSignedUrls.length === 0) {
-      return NextResponse.json({ error: "No video files found" }, { status: 400 });
-    }
-
     // Preserve stored duration and word timings so later re-renders keep captions
     const decisionToSave = {
       ...updatedDecision,
@@ -99,43 +91,32 @@ export async function POST(req: NextRequest) {
       ...(transcriptWords ? { transcript_words: transcriptWords } : {}),
     };
 
-    // Save updated decision + history, kick off render
-    await db.from("projects").update({
-      edit_decisions: decisionToSave as unknown as Record<string, unknown>,
-      refinement_history: history as unknown as Record<string, unknown>[],
-      status: "rendering",
-      render_url: null,
-    }).eq("id", projectId);
-
-    const renderRes = await callWorker("/render", {
-      video_urls:       videoSignedUrls,
-      edit_decision:    updatedDecision,
-      target_platform:  p.target_platform,
-      project_id:       projectId,
-      user_id:          user.id,
-      transcript_words: transcriptWords ?? null,
+    // Save the decision and queue the render in one transaction. A render already
+    // running carries on; a render still waiting is replaced by this one.
+    const result = await enqueueJob(db, {
+      userId: user.id,
+      projectId,
+      kind: "render",
+      projectPatch: {
+        edit_decisions: decisionToSave,
+        refinement_history: history,
+      },
     });
 
-    if (!renderRes.ok) {
-      const errText = await renderRes.text();
-      await db.from("projects").update({
-        status: "failed",
-        error_message: `Worker error: ${errText.slice(0, 300)}`,
-      }).eq("id", projectId);
-      return NextResponse.json({ error: "Worker failed to start render" }, { status: 500 });
+    if (!result.ok) {
+      await db.from("projects").update({ status: previousStatus }).eq("id", projectId);
+      return NextResponse.json({ error: result.message }, { status: result.status });
     }
 
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, jobId: result.jobId });
   } catch (err) {
     console.error("[refine route]", err);
-    if (projectId) {
+    if (projectId && previousStatus) {
+      // Nothing was queued: put the project back as it was, so the current video stays.
       try {
-        await db.from("projects").update({
-          status: "failed",
-          error_message: "Refinement failed unexpectedly. Please retry.",
-        }).eq("id", projectId);
+        await db.from("projects").update({ status: previousStatus }).eq("id", projectId);
       } catch { /* best-effort — don't mask the original error */ }
     }
-    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+    return NextResponse.json({ error: "Refinement failed. Please try again." }, { status: 500 });
   }
 }

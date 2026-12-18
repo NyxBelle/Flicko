@@ -234,7 +234,7 @@ export default function DashboardPage() {
   const filtered = (projects ?? []).filter((p) => {
     if (filter === "All") return true;
     if (filter === "Ready") return p.status === "done";
-    if (filter === "Rendering") return ["transcribing","analyzing","deciding","editing","rendering"].includes(p.status);
+    if (filter === "Rendering") return ["queued","transcribing","analyzing","deciding","editing","rendering"].includes(p.status);
     if (filter === "Drafts") return p.status === "draft";
     return true;
   });
